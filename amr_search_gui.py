@@ -1,0 +1,1153 @@
+"""AMR Search GUI — Windows desktop interface for the CARD BLAST pipeline."""
+
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox, scrolledtext
+import threading
+import queue
+import os
+import subprocess
+import sys
+import csv
+import tempfile
+import time
+import re
+import urllib.request
+import tarfile
+from pathlib import Path
+from collections import Counter
+
+# ── locate app base directory (works both frozen and from source) ────────────
+if getattr(sys, 'frozen', False):
+    _BASE = Path(sys.executable).parent
+    _SRC  = Path(sys._MEIPASS)
+else:
+    _BASE = Path(__file__).parent
+    _SRC  = _BASE
+
+# ── import pure-logic functions from amr_search.py ──────────────────────────
+sys.path.insert(0, str(_SRC))
+from amr_search import (
+    load_aro_index, parse_blast, write_tsv, write_xlsx,
+    ab1_to_fasta, BLAST_FIELDS,
+    DEFAULT_IDENTITY, DEFAULT_QCOVS, DEFAULT_SCOVS, DEFAULT_EVALUE,
+    DEFAULT_WORKERS, ASSEMBLY_SEQ_LEN_THRESHOLD,
+)
+
+# ── constants ────────────────────────────────────────────────────────────────
+DRUG_COLOR_MAP: dict[str, str] = {
+    'carbapenem':      '#FF6B6B',
+    'colistin':        '#FF6B6B',
+    'polymyxin':       '#FF6B6B',
+    'beta-lactam':     '#FFA07A',
+    'glycopeptide':    '#DA70D6',
+    'vancomycin':      '#DA70D6',
+    'fluoroquinolone': '#FFD700',
+    'quinolone':       '#FFD700',
+    'aminoglycoside':  '#ADFF2F',
+    'tetracycline':    '#90EE90',
+    'macrolide':       '#40E0D0',
+    'rifamycin':       '#87CEEB',
+    'sulfonamide':     '#9370DB',
+    'trimethoprim':    '#9370DB',
+    'chloramphenicol': '#FF69B4',
+    'lincosamide':     '#87CEFA',
+    'streptogramin':   '#DDA0DD',
+}
+
+AMR_COL_DEFS = [
+    ('Gene',       'Gene',                 160, False),
+    ('Drug Class', 'Drug Class',           180, False),
+    ('Family',     'AMR Gene Family',      140, False),
+    ('Mechanism',  'Resistance Mechanism', 160, False),
+    ('Identity%',  'Identity %',            75, True),
+    ('Coverage%',  'Query Coverage %',      80, True),
+    ('E-value',    'E-value',               80, True),
+    ('Bitscore',   'Bitscore',              70, True),
+    ('Query',      'Query',                200, False),
+]
+
+SPECIES_COL_DEFS = [
+    ('Species',    120, False),
+    ('Sequences',   80, True),
+    ('Avg ID%',     75, True),
+    ('Min ID%',     70, True),
+    ('Max ID%',     70, True),
+    ('Avg Cov%',    75, True),
+    ('Top Hit ID',  200, False),
+]
+
+SPECIES_DB_URL = "https://ftp.ncbi.nlm.nih.gov/blast/db/16S_ribosomal_RNA.tar.gz"
+SPECIES_FIELDS = 'qseqid sseqid pident length qcovs evalue bitscore stitle'
+
+
+# ── helpers ──────────────────────────────────────────────────────────────────
+
+def count_sequences(path: Path) -> int:
+    return sum(1 for line in open(path, errors='replace') if line.startswith('>'))
+
+
+def count_fastq_reads(path: Path) -> int:
+    with open(path, 'rb') as f:
+        return sum(1 for _ in f) // 4
+
+
+def fastq_to_fasta(fastq_path: Path, fasta_path: Path, progress_cb=None) -> int:
+    total = count_fastq_reads(fastq_path)
+    count = 0
+    with open(fastq_path, errors='replace') as fq, open(fasta_path, 'w') as fa:
+        while True:
+            header = fq.readline()
+            if not header:
+                break
+            seq = fq.readline().rstrip()
+            fq.readline()
+            fq.readline()
+            fa.write(f">{header[1:]}{seq}\n")
+            count += 1
+            if progress_cb and count % 2000 == 0:
+                progress_cb(count, total)
+    if progress_cb:
+        progress_cb(count, total)
+    return count
+
+
+def max_seq_len(fasta: Path) -> int:
+    max_len = cur_len = 0
+    with open(fasta, errors='replace') as f:
+        for line in f:
+            if line.startswith('>'):
+                max_len = max(max_len, cur_len)
+                cur_len = 0
+            else:
+                cur_len += len(line.rstrip())
+    return max(max_len, cur_len)
+
+
+def tag_for(drug_class: str) -> str:
+    dc = drug_class.lower()
+    for kw in DRUG_COLOR_MAP:
+        if kw in dc:
+            return kw
+    return ''
+
+
+def parse_species_name(stitle: str) -> str:
+    """Extract 'Genus species' from an NCBI 16S sequence title."""
+    title = re.sub(r'^[A-Z]{1,2}_?\d+\.\d+\s+', '', stitle.strip())
+    words = title.split()
+    if not words:
+        return stitle[:50]
+    skip = {'uncultured', 'unclassified', 'environmental', 'candidate', 'synthetic', 'bacterium'}
+    if words[0].lower() in skip and len(words) > 2:
+        return ' '.join(words[1:3])
+    return ' '.join(words[:2]) if len(words) >= 2 else words[0]
+
+
+def _blastn_exe(blastn_path: str) -> list[str]:
+    """Return blastn command prefix, finding bundled exe if needed."""
+    if Path(blastn_path).exists():
+        return [blastn_path]
+    return [blastn_path]  # hope it's on PATH
+
+
+# ── AMR search worker ─────────────────────────────────────────────────────────
+
+class SearchWorker(threading.Thread):
+    def __init__(self, params: dict, msg_queue: queue.Queue):
+        super().__init__(daemon=True)
+        self.params = params
+        self.q = msg_queue
+
+    def emit(self, kind: str, **data):
+        self.q.put({'kind': kind, **data})
+
+    def run(self):
+        try:
+            self._run()
+        except Exception as exc:
+            import traceback
+            self.emit('error', msg=f"{exc}\n\n{traceback.format_exc()}")
+
+    def _run(self):
+        p = self.params
+        input_path = Path(p['input'])
+        db_path    = Path(p['db'])
+        index_path = Path(p['index']) if p.get('index') else \
+                     db_path.with_name(db_path.stem + '_aro_index.tsv')
+        out_path   = Path(p['out'])
+        xlsx_path  = Path(p['xlsx'])
+
+        self.emit('log', msg=f"Input:  {input_path}")
+        self.emit('log', msg=f"AMR DB: {db_path}")
+        self.emit('log', msg=f"Params: identity>={p['min_identity']}%  "
+                             f"coverage>={p['min_qcovs']}%  "
+                             f"e-value<={p['evalue']:.0e}  threads={p['workers']}")
+
+        self.emit('status', msg="Loading ARO index...")
+        aro_index = load_aro_index(index_path)
+        n_entries = len(aro_index) // 2
+        if aro_index:
+            self.emit('log', msg=f"ARO index: {n_entries:,} entries")
+        else:
+            self.emit('log', msg="WARNING: ARO index not found — hits will not be annotated")
+
+        with tempfile.TemporaryDirectory(prefix='amr_gui_') as tmp_str:
+            tmp = Path(tmp_str)
+            suffix = input_path.suffix.lower()
+
+            if suffix in ('.fq', '.fastq', '.fastqsanger', '.sanger'):
+                self.emit('status', msg="Converting FASTQ -> FASTA...")
+                fasta = tmp / 'input.fasta'
+                def prog(cur, tot):
+                    pct = int(100 * cur / max(tot, 1))
+                    self.emit('progress', value=pct, msg=f"Converting: {cur:,}/{tot:,} reads")
+                n = fastq_to_fasta(input_path, fasta, prog)
+            elif suffix == '.ab1':
+                self.emit('status', msg="Reading Sanger trace...")
+                fasta = tmp / 'input.fasta'
+                n = ab1_to_fasta(input_path, fasta)
+            else:
+                self.emit('status', msg="Counting sequences...")
+                fasta = input_path
+                n = count_sequences(fasta)
+
+            self.emit('log', msg=f"Sequences: {n:,}")
+            self.emit('progress', value=5, msg=f"{n:,} sequences ready")
+
+            force = p.get('force_assembly')
+            if force is None:
+                longest = max_seq_len(fasta)
+                assembly_mode = longest >= ASSEMBLY_SEQ_LEN_THRESHOLD
+                self.emit('log', msg=f"Mode auto: {'assembly' if assembly_mode else 'reads'} "
+                                     f"(longest seq {longest:,} bp)")
+            else:
+                assembly_mode = force
+                self.emit('log', msg=f"Mode: {'assembly' if assembly_mode else 'reads'} (forced)")
+
+            self.emit('status', msg="Running AMR BLAST...")
+            self.emit('progress', value=10, msg="Starting BLAST...")
+            blast_out = tmp / 'blast_raw.tsv'
+            blastn = p.get('blastn_path') or 'blastn'
+
+            cmd = [
+                blastn, '-query', str(fasta), '-db', str(db_path),
+                '-out', str(blast_out),
+                '-outfmt', f'6 {" ".join(BLAST_FIELDS)}',
+                '-evalue', str(p['evalue']),
+                '-num_threads', str(p['workers']),
+                '-max_target_seqs', '5',
+            ]
+            self.emit('log', msg="CMD: " + " ".join(cmd))
+            start = time.time()
+            proc = subprocess.Popen(
+                cmd, stderr=subprocess.PIPE, stdout=subprocess.PIPE,
+                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0,
+            )
+            while proc.poll() is None:
+                self.emit('progress', value=-1,
+                          msg=f"AMR BLAST running... {time.time()-start:.0f}s")
+                time.sleep(0.4)
+            _, stderr = proc.communicate()
+            elapsed = time.time() - start
+            if proc.returncode != 0:
+                self.emit('error', msg=f"BLAST failed (exit {proc.returncode}):\n"
+                                       f"{stderr.decode(errors='replace')}")
+                return
+
+            self.emit('log', msg=f"AMR BLAST done in {elapsed:.1f}s")
+            self.emit('progress', value=80, msg="Parsing AMR results...")
+
+            results = parse_blast(
+                blast_out, aro_index, p['min_identity'], p['min_qcovs'],
+                assembly_mode=assembly_mode, min_scovs=p['min_scovs'],
+            )
+            self.emit('log', msg=f"AMR hits: {len(results)}")
+
+            self.emit('progress', value=90, msg="Writing outputs...")
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            write_tsv(results, out_path)
+            write_xlsx(results, xlsx_path, n)
+            self.emit('log', msg=f"Saved: {out_path.name}  |  {xlsx_path.name}")
+
+            self.emit('progress', value=100, msg="AMR search done")
+            self.emit('done', results=results, total=n,
+                      out=str(out_path), xlsx=str(xlsx_path),
+                      assembly_mode=assembly_mode,
+                      input_path=str(input_path),
+                      fasta_path=str(fasta) if fasta != input_path else str(input_path))
+
+
+# ── Speciation worker ─────────────────────────────────────────────────────────
+
+class SpeciationWorker(threading.Thread):
+    def __init__(self, params: dict, msg_queue: queue.Queue):
+        super().__init__(daemon=True)
+        self.params = params
+        self.q = msg_queue
+
+    def emit(self, kind: str, **data):
+        self.q.put({'kind': 'sp_' + kind, **data})
+
+    def run(self):
+        try:
+            self._run()
+        except Exception as exc:
+            import traceback
+            self.emit('error', msg=f"{exc}\n\n{traceback.format_exc()}")
+
+    def _run(self):
+        p = self.params
+        input_path = Path(p['input'])
+        sp_db      = Path(p['sp_db'])
+        blastn     = p.get('blastn_path') or 'blastn'
+
+        self.emit('log', msg=f"Species DB: {sp_db}")
+
+        with tempfile.TemporaryDirectory(prefix='amr_sp_') as tmp_str:
+            tmp = Path(tmp_str)
+            suffix = input_path.suffix.lower()
+
+            if suffix in ('.fq', '.fastq', '.fastqsanger', '.sanger'):
+                self.emit('status', msg="Converting FASTQ for speciation...")
+                fasta = tmp / 'sp_input.fasta'
+                fastq_to_fasta(input_path, fasta)
+            elif suffix == '.ab1':
+                fasta = tmp / 'sp_input.fasta'
+                ab1_to_fasta(input_path, fasta)
+            else:
+                fasta = input_path
+
+            sp_out = tmp / 'species_raw.tsv'
+            cmd = [
+                blastn,
+                '-query',           str(fasta),
+                '-db',              str(sp_db),
+                '-out',             str(sp_out),
+                '-outfmt',          f'6 {SPECIES_FIELDS}',
+                '-evalue',          '1e-6',
+                '-num_threads',     str(p.get('workers', 4)),
+                '-max_target_seqs', '1',
+                '-perc_identity',   '80',
+            ]
+            self.emit('log', msg="Species CMD: " + " ".join(cmd))
+            self.emit('status', msg="Running species BLAST...")
+            self.emit('progress', value=0, msg="Species BLAST starting...")
+
+            start = time.time()
+            proc = subprocess.Popen(
+                cmd, stderr=subprocess.PIPE, stdout=subprocess.PIPE,
+                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0,
+            )
+            while proc.poll() is None:
+                self.emit('progress', value=-1,
+                          msg=f"Species BLAST... {time.time()-start:.0f}s")
+                time.sleep(0.4)
+            _, stderr = proc.communicate()
+            elapsed = time.time() - start
+
+            if proc.returncode != 0:
+                self.emit('error', msg=f"Species BLAST failed:\n{stderr.decode(errors='replace')}")
+                return
+
+            self.emit('log', msg=f"Species BLAST done in {elapsed:.1f}s")
+            self.emit('progress', value=90, msg="Parsing species hits...")
+
+            hits: list[dict] = []
+            if sp_out.exists():
+                with open(sp_out) as f:
+                    for line in f:
+                        parts = line.rstrip('\n').split('\t')
+                        if len(parts) >= 8:
+                            stitle = '\t'.join(parts[7:])
+                            hits.append({
+                                'qseqid':   parts[0],
+                                'pident':   float(parts[2]),
+                                'qcovs':    float(parts[4]),
+                                'evalue':   float(parts[5]),
+                                'bitscore': float(parts[6]),
+                                'stitle':   stitle,
+                                'species':  parse_species_name(stitle),
+                            })
+
+            self.emit('log', msg=f"Species hits: {len(hits)}")
+            self.emit('progress', value=100, msg="Speciation done")
+            self.emit('done', hits=hits, elapsed=elapsed)
+
+
+# ── 16S DB download worker ────────────────────────────────────────────────────
+
+class DownloadWorker(threading.Thread):
+    def __init__(self, url: str, dest_dir: Path, msg_queue: queue.Queue):
+        super().__init__(daemon=True)
+        self.url      = url
+        self.dest_dir = dest_dir
+        self.q        = msg_queue
+
+    def emit(self, kind: str, **data):
+        self.q.put({'kind': 'dl_' + kind, **data})
+
+    def run(self):
+        try:
+            self._run()
+        except Exception as exc:
+            self.emit('error', msg=str(exc))
+
+    def _run(self):
+        self.dest_dir.mkdir(parents=True, exist_ok=True)
+        fname     = self.url.split('/')[-1]
+        dest_file = self.dest_dir / fname
+
+        self.emit('log', msg=f"Downloading {fname} (~150 MB)...")
+
+        def hook(count, block, total):
+            if total > 0:
+                pct = min(85, int(count * block * 85 / total))
+                mb  = count * block / 1_048_576
+                self.emit('progress', value=pct, msg=f"Downloading: {mb:.0f} MB")
+
+        urllib.request.urlretrieve(self.url, dest_file, hook)
+        self.emit('log', msg="Download complete. Extracting...")
+        self.emit('progress', value=88, msg="Extracting database files...")
+
+        with tarfile.open(dest_file, 'r:gz') as tar:
+            tar.extractall(self.dest_dir)
+        dest_file.unlink()
+
+        # Find the DB prefix (any .nin file)
+        db_prefix = ''
+        for f in self.dest_dir.iterdir():
+            if f.suffix in ('.nin', '.ndb'):
+                db_prefix = str(f.with_suffix(''))
+                break
+
+        self.emit('log', msg=f"16S DB ready: {db_prefix}")
+        self.emit('progress', value=100, msg="Download complete")
+        self.emit('done', db_prefix=db_prefix)
+
+
+# ── main application ──────────────────────────────────────────────────────────
+
+class AMRSearchApp:
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        self.root.title("AMR Search — CARD BLAST + Speciation")
+        self.root.geometry("1220x860")
+        self.root.minsize(960, 640)
+
+        self._results: list[dict] = []
+        self._sp_hits: list[dict] = []
+        self._last_n    = 0
+        self._last_out  = ''
+        self._last_xlsx = ''
+        self._queue: queue.Queue = queue.Queue()
+        self._worker: threading.Thread | None = None
+        self._amr_sort_col = ''
+        self._amr_sort_rev = False
+        self._sp_sort_col  = ''
+        self._sp_sort_rev  = False
+        self._pending_speciation: dict | None = None
+
+        self._setup_styles()
+        self._build_ui()
+        self._poll_queue()
+        self._auto_fill_paths()
+
+    def _setup_styles(self):
+        style = ttk.Style()
+        for theme in ('vista', 'winnative', 'clam', 'alt', 'default'):
+            if theme in style.theme_names():
+                style.theme_use(theme)
+                break
+        style.configure('Run.TButton',     font=('Segoe UI', 11, 'bold'), padding=(14, 7))
+        style.configure('DL.TButton',      font=('Segoe UI', 9), padding=(6, 4))
+        style.configure('Section.TLabelframe.Label', font=('Segoe UI', 9, 'bold'))
+        style.configure('Treeview',        rowheight=23, font=('Segoe UI', 9))
+        style.configure('Treeview.Heading', font=('Segoe UI', 9, 'bold'))
+        style.configure('Status.TLabel',   relief='sunken', padding=(4, 2))
+        style.configure('Call.TLabel',     font=('Segoe UI', 12, 'bold'))
+
+    # ── UI ────────────────────────────────────────────────────────────────
+
+    def _build_ui(self):
+        paned = ttk.PanedWindow(self.root, orient=tk.HORIZONTAL)
+        paned.pack(fill=tk.BOTH, expand=True, padx=6, pady=6)
+
+        left = ttk.Frame(paned, width=345)
+        left.pack_propagate(False)
+        paned.add(left, weight=0)
+        self._build_files(left)
+        self._build_params(left)
+        self._build_run(left)
+
+        right = ttk.Frame(paned)
+        paned.add(right, weight=1)
+        self._build_results(right)
+
+        self._status_var = tk.StringVar(value="Ready")
+        ttk.Label(self.root, textvariable=self._status_var,
+                  style='Status.TLabel').pack(side=tk.BOTTOM, fill=tk.X)
+
+    def _build_files(self, parent):
+        frm = ttk.LabelFrame(parent, text="Files", padding=8, style='Section.TLabelframe')
+        frm.pack(fill=tk.X, padx=6, pady=(6, 3))
+
+        self.input_var   = tk.StringVar()
+        self.db_var      = tk.StringVar()
+        self.index_var   = tk.StringVar()
+        self.sp_db_var   = tk.StringVar()
+        self.outdir_var  = tk.StringVar()
+
+        for label, var, cmd in [
+            ("Input File", self.input_var,  self._browse_input),
+            ("AMR DB",     self.db_var,     self._browse_db),
+            ("ARO Index",  self.index_var,  self._browse_index),
+            ("Output Dir", self.outdir_var, self._browse_outdir),
+        ]:
+            ttk.Label(frm, text=label + ":").pack(anchor=tk.W)
+            row = ttk.Frame(frm)
+            row.pack(fill=tk.X, pady=(0, 4))
+            ttk.Entry(row, textvariable=var).pack(side=tk.LEFT, fill=tk.X, expand=True)
+            ttk.Button(row, text="...", width=3, command=cmd).pack(side=tk.LEFT, padx=(3, 0))
+
+        # Species DB (bundled — user can override with custom DB)
+        ttk.Separator(frm, orient=tk.HORIZONTAL).pack(fill=tk.X, pady=(2, 4))
+        ttk.Label(frm, text="Species DB (16S):").pack(anchor=tk.W)
+        sp_row = ttk.Frame(frm)
+        sp_row.pack(fill=tk.X, pady=(0, 2))
+        ttk.Entry(sp_row, textvariable=self.sp_db_var).pack(side=tk.LEFT, fill=tk.X, expand=True)
+        ttk.Button(sp_row, text="...", width=3,
+                   command=self._browse_sp_db).pack(side=tk.LEFT, padx=(3, 0))
+        self.sp_status_lbl = ttk.Label(frm, text="  Bundled NCBI 16S DB",
+                                        foreground='green', font=('Segoe UI', 8))
+        self.sp_status_lbl.pack(anchor=tk.W)
+
+    def _build_params(self, parent):
+        frm = ttk.LabelFrame(parent, text="AMR Parameters", padding=8,
+                             style='Section.TLabelframe')
+        frm.pack(fill=tk.X, padx=6, pady=3)
+
+        self.identity_var = tk.DoubleVar(value=DEFAULT_IDENTITY)
+        self.qcovs_var    = tk.DoubleVar(value=DEFAULT_QCOVS)
+        self.scovs_var    = tk.DoubleVar(value=DEFAULT_SCOVS)
+        self.evalue_var   = tk.StringVar(value='1e-10')
+        self.workers_var  = tk.IntVar(value=min(DEFAULT_WORKERS, os.cpu_count() or 4))
+        self.mode_var     = tk.StringVar(value='auto')
+        self.blastn_var   = tk.StringVar(value='blastn')
+
+        def spin_row(lbl, var, lo, hi, inc=1.0):
+            r = ttk.Frame(frm); r.pack(fill=tk.X, pady=2)
+            ttk.Label(r, text=lbl, width=20, anchor=tk.W).pack(side=tk.LEFT)
+            ttk.Spinbox(r, textvariable=var, from_=lo, to=hi,
+                        increment=inc, width=9).pack(side=tk.LEFT)
+
+        spin_row("Min Identity %:",  self.identity_var, 50,  100, 0.5)
+        spin_row("Min Coverage %:",  self.qcovs_var,    0,   100, 1.0)
+        spin_row("Gene Coverage %:", self.scovs_var,    0,   100, 1.0)
+
+        r = ttk.Frame(frm); r.pack(fill=tk.X, pady=2)
+        ttk.Label(r, text="E-value:", width=20, anchor=tk.W).pack(side=tk.LEFT)
+        ttk.Entry(r, textvariable=self.evalue_var, width=11).pack(side=tk.LEFT)
+        spin_row("Threads:", self.workers_var, 1, os.cpu_count() or 8, 1)
+
+        mf = ttk.LabelFrame(frm, text="Search Mode", padding=4)
+        mf.pack(fill=tk.X, pady=(6, 4))
+        for val, lbl in [('auto', 'Auto-detect'), ('reads', 'Read mode'),
+                          ('assembly', 'Assembly mode')]:
+            ttk.Radiobutton(mf, text=lbl, variable=self.mode_var,
+                            value=val).pack(anchor=tk.W)
+
+        ttk.Separator(frm, orient=tk.HORIZONTAL).pack(fill=tk.X, pady=6)
+        ttk.Label(frm, text="blastn path:").pack(anchor=tk.W)
+        r2 = ttk.Frame(frm); r2.pack(fill=tk.X)
+        ttk.Entry(r2, textvariable=self.blastn_var).pack(side=tk.LEFT, fill=tk.X, expand=True)
+        ttk.Button(r2, text="...", width=3,
+                   command=self._browse_blastn).pack(side=tk.LEFT, padx=(3, 0))
+
+    def _build_run(self, parent):
+        frm = ttk.Frame(parent)
+        frm.pack(fill=tk.X, padx=6, pady=6)
+
+        self.run_btn = ttk.Button(frm, text="Run Search + Speciation",
+                                  style='Run.TButton', command=self._run_search)
+        self.run_btn.pack(fill=tk.X, pady=(0, 4))
+
+        self.open_btn = ttk.Button(frm, text="Open Reports Folder",
+                                   command=self._open_reports, state=tk.DISABLED)
+        self.open_btn.pack(fill=tk.X)
+
+        self.progress = ttk.Progressbar(parent, mode='determinate', length=300)
+        self.progress.pack(fill=tk.X, padx=6, pady=(8, 2))
+        self.prog_label_var = tk.StringVar()
+        ttk.Label(parent, textvariable=self.prog_label_var,
+                  foreground='gray', font=('Segoe UI', 8)).pack(anchor=tk.W, padx=6)
+
+    def _build_results(self, parent):
+        self.nb = ttk.Notebook(parent)
+        self.nb.pack(fill=tk.BOTH, expand=True)
+
+        # Tab 1 — AMR Results
+        tab1 = ttk.Frame(self.nb)
+        self.nb.add(tab1, text="  AMR Results  ")
+
+        self.amr_summary_var = tk.StringVar(value="No AMR results yet.")
+        ttk.Label(tab1, textvariable=self.amr_summary_var,
+                  font=('Segoe UI', 9, 'bold')).pack(anchor=tk.W, padx=6, pady=(6, 0))
+
+        tf = ttk.Frame(tab1); tf.pack(fill=tk.BOTH, expand=True, padx=6, pady=4)
+        cols = [h for h, _, _, _ in AMR_COL_DEFS]
+        self.amr_tree = ttk.Treeview(tf, columns=cols, show='headings', selectmode='browse')
+        for h, w, rj, _ in [(h, w, rj, k) for h, k, w, rj in AMR_COL_DEFS]:
+            self.amr_tree.heading(h, text=h, command=lambda c=h: self._sort_amr(c))
+            self.amr_tree.column(h, width=w, anchor=tk.E if rj else tk.W, stretch=True)
+        vsb = ttk.Scrollbar(tf, orient=tk.VERTICAL,   command=self.amr_tree.yview)
+        hsb = ttk.Scrollbar(tf, orient=tk.HORIZONTAL, command=self.amr_tree.xview)
+        self.amr_tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+        self.amr_tree.grid(row=0, column=0, sticky='nsew')
+        vsb.grid(row=0, column=1, sticky='ns')
+        hsb.grid(row=1, column=0, sticky='ew')
+        tf.rowconfigure(0, weight=1); tf.columnconfigure(0, weight=1)
+        for kw, color in DRUG_COLOR_MAP.items():
+            self.amr_tree.tag_configure(kw, background=color, foreground='#111111')
+        self.amr_tree.bind('<<TreeviewSelect>>', self._on_amr_select)
+
+        df = ttk.LabelFrame(tab1, text="Selected hit", padding=4)
+        df.pack(fill=tk.X, padx=6, pady=(0, 2))
+        self.detail_text = tk.Text(df, height=4, state=tk.DISABLED,
+                                   font=('Consolas', 9), wrap=tk.WORD,
+                                   relief=tk.FLAT, bg=self.root.cget('bg'))
+        self.detail_text.pack(fill=tk.X)
+
+        bf = ttk.Frame(tab1); bf.pack(fill=tk.X, padx=6, pady=(0, 4))
+        self.export_tsv_btn = ttk.Button(bf, text="Export TSV",
+                                          command=self._export_tsv, state=tk.DISABLED)
+        self.export_tsv_btn.pack(side=tk.LEFT, padx=(0, 4))
+        self.export_xlsx_btn = ttk.Button(bf, text="Export Excel",
+                                           command=self._export_xlsx, state=tk.DISABLED)
+        self.export_xlsx_btn.pack(side=tk.LEFT)
+        ttk.Button(bf, text="Clear", command=self._clear_amr).pack(side=tk.RIGHT)
+
+        # Tab 2 — Speciation
+        tab2 = ttk.Frame(self.nb)
+        self.nb.add(tab2, text="  Speciation  ")
+
+        self.sp_call_var = tk.StringVar(value="No speciation run yet.")
+        call_frm = ttk.LabelFrame(tab2, text="Species Call", padding=8)
+        call_frm.pack(fill=tk.X, padx=6, pady=6)
+        ttk.Label(call_frm, textvariable=self.sp_call_var,
+                  style='Call.TLabel').pack(anchor=tk.W)
+        self.sp_conf_var = tk.StringVar()
+        ttk.Label(call_frm, textvariable=self.sp_conf_var,
+                  foreground='gray').pack(anchor=tk.W)
+
+        sp_tf = ttk.Frame(tab2); sp_tf.pack(fill=tk.BOTH, expand=True, padx=6, pady=(0, 4))
+        sp_cols = [h for h, _, _ in SPECIES_COL_DEFS]
+        self.sp_tree = ttk.Treeview(sp_tf, columns=sp_cols, show='headings', selectmode='browse')
+        for h, w, rj in SPECIES_COL_DEFS:
+            self.sp_tree.heading(h, text=h, command=lambda c=h: self._sort_sp(c))
+            self.sp_tree.column(h, width=w, anchor=tk.E if rj else tk.W, stretch=True)
+        sp_vsb = ttk.Scrollbar(sp_tf, orient=tk.VERTICAL,   command=self.sp_tree.yview)
+        sp_hsb = ttk.Scrollbar(sp_tf, orient=tk.HORIZONTAL, command=self.sp_tree.xview)
+        self.sp_tree.configure(yscrollcommand=sp_vsb.set, xscrollcommand=sp_hsb.set)
+        self.sp_tree.grid(row=0, column=0, sticky='nsew')
+        sp_vsb.grid(row=0, column=1, sticky='ns')
+        sp_hsb.grid(row=1, column=0, sticky='ew')
+        sp_tf.rowconfigure(0, weight=1); sp_tf.columnconfigure(0, weight=1)
+
+        sp_bf = ttk.Frame(tab2); sp_bf.pack(fill=tk.X, padx=6, pady=(0, 4))
+        self.export_sp_btn = ttk.Button(sp_bf, text="Export Speciation TSV",
+                                         command=self._export_sp_tsv, state=tk.DISABLED)
+        self.export_sp_btn.pack(side=tk.LEFT)
+
+        # Tab 3 — Summary
+        tab3 = ttk.Frame(self.nb)
+        self.nb.add(tab3, text="  Summary  ")
+        self.summary_text = scrolledtext.ScrolledText(
+            tab3, state=tk.DISABLED, wrap=tk.WORD, font=('Consolas', 10))
+        self.summary_text.pack(fill=tk.BOTH, expand=True, padx=4, pady=4)
+
+        # Tab 4 — Log
+        tab4 = ttk.Frame(self.nb)
+        self.nb.add(tab4, text="  Log  ")
+        self.log_text = scrolledtext.ScrolledText(
+            tab4, state=tk.DISABLED, wrap=tk.WORD, font=('Consolas', 9))
+        self.log_text.pack(fill=tk.BOTH, expand=True, padx=4, pady=4)
+        ttk.Button(tab4, text="Clear Log",
+                   command=self._clear_log).pack(anchor=tk.E, padx=4, pady=(0, 4))
+
+    # ── auto-fill ─────────────────────────────────────────────────────────
+
+    def _auto_fill_paths(self):
+        for base in (_SRC, _BASE):
+            if (base / 'amr_db.nin').exists() or (base / 'amr_db.ndb').exists():
+                self.db_var.set(str(base / 'amr_db')); break
+        for base in (_SRC, _BASE):
+            idx = base / 'amr_db_aro_index.tsv'
+            if idx.exists():
+                self.index_var.set(str(idx)); break
+        self.outdir_var.set(str(_BASE / 'reports'))
+
+        # blastn: bundled _SRC/bin/, then _BASE/bin/, then PATH, then installed
+        for base in (_SRC, _BASE):
+            b = base / 'bin' / 'blastn.exe'
+            if b.exists():
+                self.blastn_var.set(str(b)); break
+        else:
+            import shutil, glob as _g
+            if shutil.which('blastn'):
+                self.blastn_var.set('blastn')
+            else:
+                matches = _g.glob(r'C:\Program Files\NCBI\blast-*\bin\blastn.exe')
+                if matches:
+                    self.blastn_var.set(sorted(matches)[-1])
+
+        # Species DB: bundled in _SRC/species_db (frozen) or project/species_db (source)
+        sp_found = False
+        for base in (_SRC, _BASE):
+            sp_dir = base / 'species_db'
+            if sp_dir.exists():
+                for f in sp_dir.iterdir():
+                    if f.suffix in ('.nin', '.ndb'):
+                        self.sp_db_var.set(str(f.with_suffix('')))
+                        sp_found = True
+                        break
+            if sp_found:
+                break
+        if sp_found:
+            self.sp_status_lbl.configure(text="  Bundled NCBI 16S DB (ready)",
+                                          foreground='green')
+        else:
+            self.sp_status_lbl.configure(text="  No 16S DB found — speciation disabled",
+                                          foreground='gray')
+
+    # ── browse callbacks ──────────────────────────────────────────────────
+
+    def _browse_input(self):
+        p = filedialog.askopenfilename(
+            title="Select input sequence file",
+            filetypes=[("Sequence files",
+                        "*.fasta *.fa *.fna *.ffn *.fastq *.fq *.fastqsanger *.sanger *.ab1"),
+                       ("All files", "*.*")])
+        if p: self.input_var.set(p)
+
+    def _browse_db(self):
+        p = filedialog.askopenfilename(
+            title="Select any AMR BLAST DB file (e.g. amr_db.nin)",
+            filetypes=[("BLAST DB", "*.nin *.ndb *.nhr *.nsq"), ("All files", "*.*")])
+        if p:
+            for ext in ('.nin', '.ndb', '.nhr', '.nsq', '.not', '.ntf', '.nto'):
+                if p.endswith(ext): p = p[:-len(ext)]; break
+            self.db_var.set(p)
+
+    def _browse_index(self):
+        p = filedialog.askopenfilename(title="Select ARO index TSV",
+            filetypes=[("TSV", "*.tsv"), ("All files", "*.*")])
+        if p: self.index_var.set(p)
+
+    def _browse_outdir(self):
+        p = filedialog.askdirectory(title="Select output directory")
+        if p: self.outdir_var.set(p)
+
+    def _browse_blastn(self):
+        p = filedialog.askopenfilename(title="Select blastn executable",
+            filetypes=[("Executable", "blastn.exe blastn *.exe"), ("All files", "*.*")])
+        if p: self.blastn_var.set(p)
+
+    def _browse_sp_db(self):
+        p = filedialog.askopenfilename(
+            title="Select species BLAST DB file (e.g. 16S_ribosomal_RNA.nin)",
+            filetypes=[("BLAST DB", "*.nin *.ndb *.nhr"), ("All files", "*.*")])
+        if p:
+            for ext in ('.nin', '.ndb', '.nhr', '.nsq', '.not', '.ntf', '.nto'):
+                if p.endswith(ext): p = p[:-len(ext)]; break
+            self.sp_db_var.set(p)
+
+    # ── run ───────────────────────────────────────────────────────────────
+
+    def _run_search(self):
+        inp = self.input_var.get().strip()
+        db  = self.db_var.get().strip()
+        if not inp:
+            messagebox.showerror("Missing input", "Please select an input sequence file.")
+            return
+        if not Path(inp).exists():
+            messagebox.showerror("File not found", f"Input file not found:\n{inp}")
+            return
+        if not db:
+            messagebox.showerror("Missing AMR DB", "Please select the AMR BLAST database.")
+            return
+        try:
+            evalue = float(self.evalue_var.get())
+        except ValueError:
+            messagebox.showerror("Bad e-value", "E-value must be a number (e.g. 1e-10).")
+            return
+
+        outdir = Path(self.outdir_var.get().strip() or str(_BASE / 'reports'))
+        stem   = Path(inp).stem
+        params = {
+            'input':          inp,
+            'db':             db,
+            'index':          self.index_var.get().strip() or None,
+            'out':            str(outdir / f"{stem}_amr_hits.tsv"),
+            'xlsx':           str(outdir / f"{stem}_amr_hits.xlsx"),
+            'min_identity':   self.identity_var.get(),
+            'min_qcovs':      self.qcovs_var.get(),
+            'min_scovs':      self.scovs_var.get(),
+            'evalue':         evalue,
+            'workers':        self.workers_var.get(),
+            'force_assembly': None if self.mode_var.get() == 'auto'
+                              else (self.mode_var.get() == 'assembly'),
+            'blastn_path':    self.blastn_var.get().strip() or 'blastn',
+            'sp_db':          self.sp_db_var.get().strip(),
+        }
+
+        self._clear_amr()
+        self._clear_sp()
+        self._clear_log()
+        self.run_btn.configure(state=tk.DISABLED)
+        self.open_btn.configure(state=tk.DISABLED)
+        self.progress.configure(mode='indeterminate')
+        self.progress.start(12)
+        self.prog_label_var.set("Starting...")
+        self._last_out  = params['out']
+        self._last_xlsx = params['xlsx']
+        self._pending_speciation = None
+
+        self._worker = SearchWorker(params, self._queue)
+        self._worker.start()
+
+    def _open_reports(self):
+        outdir = self.outdir_var.get().strip() or str(_BASE / 'reports')
+        if sys.platform == 'win32':
+            os.startfile(outdir)
+        else:
+            subprocess.Popen(['xdg-open', outdir])
+
+    # ── queue ─────────────────────────────────────────────────────────────
+
+    def _poll_queue(self):
+        try:
+            while True:
+                self._handle_msg(self._queue.get_nowait())
+        except queue.Empty:
+            pass
+        self.root.after(80, self._poll_queue)
+
+    def _handle_msg(self, msg: dict):
+        k = msg['kind']
+
+        if k == 'log':
+            self._log(msg['msg'])
+        elif k == 'status':
+            self._status_var.set(msg['msg'])
+        elif k == 'progress':
+            self._update_progress(msg['value'], msg.get('msg', ''))
+        elif k == 'done':
+            self._on_amr_done(msg)
+        elif k == 'error':
+            self._on_error(msg['msg'])
+
+        elif k == 'sp_log':
+            self._log(msg['msg'])
+        elif k == 'sp_status':
+            self._status_var.set(msg['msg'])
+        elif k == 'sp_progress':
+            self._update_progress(msg['value'], msg.get('msg', ''))
+        elif k == 'sp_done':
+            self._on_sp_done(msg)
+        elif k == 'sp_error':
+            self._on_error(msg['msg'])
+
+
+    def _update_progress(self, val, text=''):
+        self.prog_label_var.set(text)
+        if val == -1:
+            if self.progress['mode'] != 'indeterminate':
+                self.progress.configure(mode='indeterminate')
+                self.progress.start(12)
+        else:
+            self.progress.stop()
+            self.progress.configure(mode='determinate', value=val)
+
+    # ── AMR done ──────────────────────────────────────────────────────────
+
+    def _on_amr_done(self, msg: dict):
+        self._update_progress(100, "AMR search done")
+        results = msg['results']
+        total   = msg['total']
+        self._results = results
+        self._last_n  = total
+
+        self._populate_amr_tree(results, msg.get('assembly_mode', False))
+        hits_w = len({r['Query'] for r in results})
+        genes  = len({r['Gene']  for r in results})
+        sumtxt = (f"{len(results)} AMR hits  |  "
+                  f"{hits_w:,}/{total:,} seqs matched  |  {genes} unique genes")
+        self.amr_summary_var.set(sumtxt)
+        self._status_var.set(sumtxt)
+        self._log(sumtxt)
+        self._build_summary_tab(results, total)
+        self.open_btn.configure(state=tk.NORMAL)
+        if results:
+            self.export_tsv_btn.configure(state=tk.NORMAL)
+            self.export_xlsx_btn.configure(state=tk.NORMAL)
+
+        # Trigger speciation if a species DB is set
+        sp_db = msg.get('sp_db') or self.sp_db_var.get().strip()
+        if sp_db and Path(sp_db + '.nin').exists() or (sp_db and Path(sp_db + '.ndb').exists()):
+            self._log("Starting speciation...")
+            self._status_var.set("Running species identification...")
+            self._update_progress(-1, "Species BLAST running...")
+            sp_params = {
+                'input':       msg.get('input_path') or self.input_var.get().strip(),
+                'sp_db':       sp_db,
+                'blastn_path': self.blastn_var.get().strip() or 'blastn',
+                'workers':     self.workers_var.get(),
+            }
+            SpeciationWorker(sp_params, self._queue).start()
+        else:
+            # No speciation — re-enable run button
+            self.run_btn.configure(state=tk.NORMAL)
+            if not results:
+                messagebox.showinfo("No hits",
+                                    "No AMR hits found above thresholds.\n"
+                                    "Try lowering Min Identity % or Min Coverage %.")
+
+    # ── Speciation done ───────────────────────────────────────────────────
+
+    def _on_sp_done(self, msg: dict):
+        self._update_progress(100, "Speciation done")
+        self.run_btn.configure(state=tk.NORMAL)
+
+        hits = msg.get('hits', [])
+        self._sp_hits = hits
+        self._populate_sp_tab(hits)
+        self._status_var.set(f"Speciation complete — {len(hits)} sequences assigned")
+        self._log(f"Speciation: {len(hits)} sequences classified")
+        self.nb.select(1)  # switch to Speciation tab
+
+    # ── Error ─────────────────────────────────────────────────────────────
+
+    def _on_error(self, msg: str):
+        self._update_progress(0, "Error")
+        self.run_btn.configure(state=tk.NORMAL)
+        self._status_var.set("Error — see Log tab")
+        self._log("ERROR: " + msg)
+        messagebox.showerror("Error", msg[:500])
+
+    # ── AMR tree display ──────────────────────────────────────────────────
+
+    def _populate_amr_tree(self, results: list[dict], assembly_mode: bool):
+        for item in self.amr_tree.get_children():
+            self.amr_tree.delete(item)
+        cov_key = 'Gene Coverage %' if assembly_mode else 'Query Coverage %'
+        for r in results:
+            dc    = r['Drug Class']
+            dcs   = dc.split(';')[0].strip() if ';' in dc else dc
+            tag   = tag_for(dc)
+            vals  = (r['Gene'], dcs, r['AMR Gene Family'], r['Resistance Mechanism'],
+                     f"{r['Identity %']:.1f}", f"{r[cov_key]:.1f}",
+                     f"{r['E-value']:.1e}", f"{r['Bitscore']:.0f}", r['Query'])
+            self.amr_tree.insert('', tk.END, values=vals, tags=(tag,) if tag else ())
+
+    def _sort_amr(self, col: str):
+        items = [(self.amr_tree.set(k, col), k) for k in self.amr_tree.get_children()]
+        rev   = (self._amr_sort_col == col) and not self._amr_sort_rev
+        try:    items.sort(key=lambda t: float(t[0]), reverse=rev)
+        except: items.sort(key=lambda t: t[0].lower(), reverse=rev)
+        for i, (_, k) in enumerate(items): self.amr_tree.move(k, '', i)
+        self._amr_sort_col = col; self._amr_sort_rev = rev
+        for h, _, _, _ in AMR_COL_DEFS:
+            arrow = (' v' if rev else ' ^') if h == col else ''
+            self.amr_tree.heading(h, text=h.rstrip(' ^v') + arrow,
+                                  command=lambda c=h: self._sort_amr(c))
+
+    def _on_amr_select(self, _event):
+        sel = self.amr_tree.selection()
+        if not sel: return
+        idx = self.amr_tree.index(sel[0])
+        if idx < len(self._results):
+            r = self._results[idx]
+            txt = (f"Gene: {r['Gene']}  |  ARO: {r['ARO Accession']}\n"
+                   f"Drug Class: {r['Drug Class']}\n"
+                   f"Family: {r['AMR Gene Family']}  |  Mechanism: {r['Resistance Mechanism']}\n"
+                   f"Identity: {r['Identity %']:.1f}%  |  "
+                   f"Q.Cov: {r['Query Coverage %']:.1f}%  |  "
+                   f"Gene Cov: {r['Gene Coverage %']:.1f}%  |  "
+                   f"E-value: {r['E-value']:.2e}  |  Bitscore: {r['Bitscore']:.0f}\n"
+                   f"Query: {r['Query']}")
+            self.detail_text.configure(state=tk.NORMAL)
+            self.detail_text.delete('1.0', tk.END)
+            self.detail_text.insert(tk.END, txt)
+            self.detail_text.configure(state=tk.DISABLED)
+
+    # ── Speciation tab display ────────────────────────────────────────────
+
+    def _populate_sp_tab(self, hits: list[dict]):
+        for item in self.sp_tree.get_children():
+            self.sp_tree.delete(item)
+
+        if not hits:
+            self.sp_call_var.set("No species hits above threshold")
+            self.sp_conf_var.set("")
+            return
+
+        # Aggregate by species
+        by_sp: dict[str, list[dict]] = {}
+        for h in hits:
+            by_sp.setdefault(h['species'], []).append(h)
+
+        # Sort by number of supporting sequences descending
+        rows = sorted(by_sp.items(), key=lambda x: -len(x[1]))
+        total_hits = len(hits)
+
+        for sp, sp_hits in rows:
+            idents = [h['pident'] for h in sp_hits]
+            covs   = [h['qcovs']  for h in sp_hits]
+            top_id = sp_hits[0]['stitle'][:80]
+            pct    = 100 * len(sp_hits) / total_hits
+            vals   = (sp, len(sp_hits),
+                      f"{sum(idents)/len(idents):.1f}",
+                      f"{min(idents):.1f}",
+                      f"{max(idents):.1f}",
+                      f"{sum(covs)/len(covs):.1f}",
+                      top_id)
+            self.sp_tree.insert('', tk.END, values=vals)
+
+        # Top call
+        top_sp, top_hits_list = rows[0]
+        avg_id   = sum(h['pident'] for h in top_hits_list) / len(top_hits_list)
+        pct_seqs = 100 * len(top_hits_list) / total_hits
+        self.sp_call_var.set(top_sp)
+        self.sp_conf_var.set(
+            f"Avg identity: {avg_id:.1f}%  |  "
+            f"{len(top_hits_list)}/{total_hits} sequences ({pct_seqs:.1f}%)  |  "
+            f"{len(rows)} species detected"
+        )
+
+        if self.export_sp_btn:
+            self.export_sp_btn.configure(state=tk.NORMAL)
+
+    def _sort_sp(self, col: str):
+        items = [(self.sp_tree.set(k, col), k) for k in self.sp_tree.get_children()]
+        rev   = (self._sp_sort_col == col) and not self._sp_sort_rev
+        try:    items.sort(key=lambda t: float(t[0]), reverse=rev)
+        except: items.sort(key=lambda t: t[0].lower(), reverse=rev)
+        for i, (_, k) in enumerate(items): self.sp_tree.move(k, '', i)
+        self._sp_sort_col = col; self._sp_sort_rev = rev
+
+    # ── Summary tab ───────────────────────────────────────────────────────
+
+    def _build_summary_tab(self, results: list[dict], total: int):
+        if not results: return
+        hits_w = len({r['Query'] for r in results})
+        genes  = len({r['Gene']  for r in results})
+        dc_cnt: Counter = Counter()
+        for r in results:
+            for dc in r['Drug Class'].split(';'):
+                dc = dc.strip()
+                if dc and dc != '—': dc_cnt[dc] += 1
+        mech_cnt: Counter = Counter(r['Resistance Mechanism'] for r in results)
+
+        lines = ['=' * 52, '  AMR SEARCH SUMMARY', '=' * 52,
+                 f'  Sequences searched : {total:>10,}',
+                 f'  Seqs with hits     : {hits_w:>10,}  ({100*hits_w/max(total,1):.2f}%)',
+                 f'  Total AMR hits     : {len(results):>10,}',
+                 f'  Unique genes       : {genes:>10}',
+                 f'  Drug classes       : {len(dc_cnt):>10}',
+                 '', '  Drug Class Breakdown:', '  ' + '-' * 48]
+        for dc, cnt in sorted(dc_cnt.items(), key=lambda x: -x[1]):
+            pct = 100 * cnt / max(len(results), 1)
+            lines.append(f'  {dc:<38} {cnt:>4}  ({pct:4.1f}%)')
+        lines += ['', '  Top Resistance Mechanisms:', '  ' + '-' * 48]
+        for mech, cnt in mech_cnt.most_common(10):
+            lines.append(f'  {mech:<38} {cnt:>4}')
+
+        sp_call = self.sp_call_var.get()
+        if sp_call and 'No' not in sp_call:
+            lines += ['', '  Species Identification:', '  ' + '-' * 48,
+                      f'  Top call: {sp_call}',
+                      f'  {self.sp_conf_var.get()}']
+
+        self.summary_text.configure(state=tk.NORMAL)
+        self.summary_text.delete('1.0', tk.END)
+        self.summary_text.insert(tk.END, '\n'.join(lines))
+        self.summary_text.configure(state=tk.DISABLED)
+
+    # ── export ────────────────────────────────────────────────────────────
+
+    def _export_tsv(self):
+        if not self._results: return
+        p = filedialog.asksaveasfilename(defaultextension='.tsv',
+            filetypes=[("TSV", "*.tsv"), ("All files", "*.*")],
+            initialfile=Path(self._last_out).name if self._last_out else "amr_hits.tsv")
+        if p: write_tsv(self._results, Path(p)); self._log(f"TSV: {p}")
+
+    def _export_xlsx(self):
+        if not self._results: return
+        p = filedialog.asksaveasfilename(defaultextension='.xlsx',
+            filetypes=[("Excel", "*.xlsx"), ("All files", "*.*")],
+            initialfile=Path(self._last_xlsx).name if self._last_xlsx else "amr_hits.xlsx")
+        if p: write_xlsx(self._results, Path(p), self._last_n); self._log(f"Excel: {p}")
+
+    def _export_sp_tsv(self):
+        if not self._sp_hits: return
+        p = filedialog.asksaveasfilename(defaultextension='.tsv',
+            filetypes=[("TSV", "*.tsv"), ("All files", "*.*")],
+            initialfile="species_hits.tsv")
+        if not p: return
+        with open(p, 'w', newline='') as f:
+            w = csv.DictWriter(f, fieldnames=['qseqid', 'species', 'pident', 'qcovs',
+                                               'evalue', 'bitscore', 'stitle'],
+                               delimiter='\t')
+            w.writeheader()
+            w.writerows({k: h[k] for k in w.fieldnames} for h in self._sp_hits)
+        self._log(f"Species TSV: {p}")
+
+    # ── clear ─────────────────────────────────────────────────────────────
+
+    def _clear_amr(self):
+        self._results = []
+        for item in self.amr_tree.get_children(): self.amr_tree.delete(item)
+        self.amr_summary_var.set("No AMR results yet.")
+        self.detail_text.configure(state=tk.NORMAL)
+        self.detail_text.delete('1.0', tk.END)
+        self.detail_text.configure(state=tk.DISABLED)
+        self.export_tsv_btn.configure(state=tk.DISABLED)
+        self.export_xlsx_btn.configure(state=tk.DISABLED)
+        self.summary_text.configure(state=tk.NORMAL)
+        self.summary_text.delete('1.0', tk.END)
+        self.summary_text.configure(state=tk.DISABLED)
+
+    def _clear_sp(self):
+        self._sp_hits = []
+        for item in self.sp_tree.get_children(): self.sp_tree.delete(item)
+        self.sp_call_var.set("No speciation run yet.")
+        self.sp_conf_var.set("")
+        self.export_sp_btn.configure(state=tk.DISABLED)
+
+    def _clear_log(self):
+        self.log_text.configure(state=tk.NORMAL)
+        self.log_text.delete('1.0', tk.END)
+        self.log_text.configure(state=tk.DISABLED)
+
+    def _log(self, msg: str):
+        self.log_text.configure(state=tk.NORMAL)
+        self.log_text.insert(tk.END, f"[{time.strftime('%H:%M:%S')}] {msg}\n")
+        self.log_text.see(tk.END)
+        self.log_text.configure(state=tk.DISABLED)
+
+
+# ── entry point ───────────────────────────────────────────────────────────────
+
+def main():
+    root = tk.Tk()
+    try:
+        root.iconbitmap(default='')
+    except Exception:
+        pass
+    AMRSearchApp(root)
+    root.mainloop()
+
+
+if __name__ == '__main__':
+    main()

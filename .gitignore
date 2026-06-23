@@ -1,0 +1,39 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# PyInstaller build artefacts
+build/
+
+# Portable installer - distributed via GitHub Releases
+dist/AMRSearch_portable.exe
+
+# PyInstaller ONEDIR output (large, binary-heavy)
+dist/_internal/
+dist/AMRSearch/
+dist/AMRSearch.exe
+
+# Pre-built BLAST databases (rebuild via loaders/build_amr_db.py)
+amr_db.n*
+amr_db_aro_index.tsv
+amr_db_sequences.fna
+species_db/
+
+# Large sample / test input files
+*.fastqsanger
+GCF_*.fna
+ka.fasta
+pa.fasta
+query.fasta
+
+# Output reports
+reports/
+*_amr_hits.tsv
+
+# IDE / OS
+.claude/
+.vscode/
+*.DS_Store
+Thumbs.db

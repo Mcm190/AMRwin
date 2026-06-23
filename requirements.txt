@@ -1,0 +1,5 @@
+biopython>=1.81
+tqdm>=4.65
+tabulate>=0.9
+rich>=13.0
+openpyxl>=3.1
