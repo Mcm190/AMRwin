@@ -15,6 +15,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 from pathlib import Path
@@ -462,7 +463,7 @@ def write_xlsx(results: list[dict], path: Path, total_reads: int) -> None:
     ws = wb.create_sheet('AMR Hits')
 
     columns = [
-        ('Rank',                  6),
+        ('Rank',                 10),
         ('Gene',                 24),
         ('Drug Class',           28),
         ('AMR Gene Family',      22),
@@ -472,7 +473,7 @@ def write_xlsx(results: list[dict], path: Path, total_reads: int) -> None:
         ('Coverage %',           10),
         ('Align Length',         11),
         ('E-value',              12),
-        ('Bitscore',             10),
+        ('Bitscore',             14),
         ('Query Read',           28),
     ]
 
@@ -709,7 +710,7 @@ def write_xlsx(results: list[dict], path: Path, total_reads: int) -> None:
     pie_cats = Reference(ws4, min_col=1, min_row=mech_start+1, max_row=mech_start+len(mech_data))
     pie.add_data(pie_data, titles_from_data=True)
     pie.set_categories(pie_cats)
-    ws4.add_chart(pie, 'D20')
+    ws4.add_chart(pie, 'S1')
 
     # ------------------------------------------------------------------
     # Tab colours
@@ -728,9 +729,15 @@ def write_xlsx(results: list[dict], path: Path, total_reads: int) -> None:
                 (len(str(cell.value)) for cell in col if cell.value is not None),
                 default=0,
             )
-            sheet.column_dimensions[get_column_letter(col[0].column)].width = (
-                min(max(best + 2, min_w), max_w)
-            )
+            letter = get_column_letter(col[0].column)
+            current = sheet.column_dimensions.get(letter)
+            width = min(max(best * 1.15 + 3, current.width if current else min_w), max_w)
+            sheet.column_dimensions[letter].width = width
+            for cell in col:
+                if cell.alignment.wrap_text and isinstance(cell.value, str):
+                    lines = textwrap.wrap(cell.value, width=max(1, int(width * .85) - 2))
+                    row = sheet.row_dimensions[cell.row]
+                    row.height = max(row.height or 18, 16 * len(lines) + 5)
 
     for sheet in (ws, ws2, ws3, ws4):
         autofit(sheet)

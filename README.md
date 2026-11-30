@@ -83,7 +83,7 @@ AMRWin v1.0.1 uses CARD Broad Street 4.0.2, released in August 2026. The default
 
 The desktop app can compare reads to the NCBI 16S ribosomal RNA database. It groups matching reads by species and reports the top species with support and identity statistics. Clear the **Species DB (16S)** field to run only the AMR search.
 
-## Build on Linux
+## Build a Linux AppImage
 
 These commands use Ubuntu 22.04 or newer on x86-64. The local install script downloads the current CARD and NCBI 16S datasets, builds the CARD index, and bakes both databases into a local AppImage. Run it again to refresh both datasets. Check the bundled versions under **Help → About AMRWin**.
 
@@ -96,6 +96,25 @@ cd AMRwin
 python3 -m venv .venv
 .venv/bin/python packaging/build_local.py
 ./dist/AMRWin-x86_64.AppImage
+```
+
+To run the same build steps individually, use the virtual environment created above.
+
+```bash
+# Install PyInstaller and the application dependencies
+.venv/bin/python -m pip install -r requirements.txt pyinstaller==6.19.0
+
+# Fetch and stage native BLAST+, the current CARD release, and NCBI 16S
+.venv/bin/python packaging/prepare_bundle.py --local
+
+# Freeze the desktop app into dist/AMRSearch/
+.venv/bin/python -m PyInstaller --noconfirm amr_search_gui.spec
+
+# Add the launcher and package dist/AMRWin-x86_64.AppImage
+bash packaging/linux/build_appimage.sh
+
+# Run the AppImage using its built-in extraction mode if FUSE is unavailable
+./dist/AMRWin-x86_64.AppImage --appimage-extract-and-run
 ```
 
 ### Run from source on Linux
@@ -148,6 +167,24 @@ Run `amr_search.py` with Python from the source checkout after installing the re
 ```
 
 By default, reports go under `reports/` and the ARO index is read from `<db>_aro_index.tsv`. Use `--index` to supply its path explicitly. Read mode applies `--min-coverage` to query coverage. Assembly mode applies `--min-gene-coverage` to reference coverage and is selected automatically for inputs with any sequence at least 10 kb long.
+
+### Generate an Excel report
+
+Use `--xlsx` to choose where the CLI saves the workbook. `--out` sets the separate TSV path. This command generates the workbook shown below from the included sample and CARD 4.0.2.
+
+```bash
+.venv/bin/python amr_search.py --input test_samples.fasta --db amr_db --xlsx reports/amrwin-report.xlsx --out reports/amrwin-report.tsv
+```
+
+Open `reports/amrwin-report.xlsx` in GridCraft or another XLSX viewer. The workbook contains **AMR Hits**, **Drug Class Summary**, **Summary Stats**, and **Charts**. The CLI writes the workbook when hits pass the selected thresholds.
+
+**AMR Hits in GridCraft**
+
+![The AMR Hits worksheet in GridCraft with a colour-coded hit and coverage statistics](docs/images/excel-amr-hits.png)
+
+**Charts in GridCraft**
+
+![The Charts worksheet in GridCraft showing hits by drug class and resistance mechanism](docs/images/excel-charts.png)
 
 ### Rebuild the source database
 

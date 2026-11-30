@@ -15,6 +15,7 @@ import argparse
 import hashlib
 import json
 import shutil
+import ssl
 import subprocess
 import sys
 import tarfile
@@ -22,6 +23,11 @@ import tempfile
 import time
 import urllib.request
 from pathlib import Path
+
+try:
+    import certifi
+except ImportError:
+    certifi = None
 
 CARD_VERSION = '4.0.2'
 CARD_URL = f'https://card.mcmaster.ca/download/0/broadstreet-v{CARD_VERSION}.tar.bz2'
@@ -42,9 +48,12 @@ ARO_INDEX_NAME = 'aro_index.tsv'
 def download_card(dest: Path, url: str) -> Path:
     print(f'Downloading CARD from {url}', flush=True)
     tarball = dest / 'card-data.tar.bz2'
+    tls = ssl.create_default_context()
+    if certifi is not None:
+        tls.load_verify_locations(certifi.where())
     for attempt in range(5):
         try:
-            with urllib.request.urlopen(url, timeout=30) as response, tarball.open('wb') as file:
+            with urllib.request.urlopen(url, timeout=30, context=tls) as response, tarball.open('wb') as file:
                 shutil.copyfileobj(response, file)
             break
         except OSError as e:
