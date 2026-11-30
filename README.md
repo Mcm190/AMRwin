@@ -9,7 +9,7 @@ Get the Windows EXE or Linux AppImage from the [latest release](https://github.c
 - **Windows** — Open `AMRSearch_portable.exe` in a writable folder. It extracts the app alongside itself and launches it.
 - **Linux** — Run `chmod +x AMRWin-x86_64.AppImage` and then `./AMRWin-x86_64.AppImage`. On systems without FUSE, use `./AMRWin-x86_64.AppImage --appimage-extract-and-run`. Reports default to `~/.local/share/amrwin/reports`, or `$XDG_DATA_HOME/amrwin/reports` if set.
 
-In the release app, click **Set up CARD 4.0.2** once to download the dataset directly from McMaster and build a local BLAST database. You can search offline after setup. **Help → About AMRWin** shows the bundled NCBI 16S build date and the selected CARD version. Local builds also show the bundled CARD version. [CARD terms of use](https://card.mcmaster.ca/about)
+On first launch, choose **Yes** in **Initial Setup** to download CARD 4.0.2 directly from McMaster and build the AMR database and ARO index. You can also choose **Set up CARD 4.0.2** later in the Files panel. You can search offline after setup. **Help → About AMRWin** shows the bundled NCBI 16S build date and the selected CARD version. Local builds also show the bundled CARD version. [CARD terms of use](https://card.mcmaster.ca/about)
 
 ## Screenshots
 

@@ -455,6 +455,8 @@ class AMRSearchApp:
         self._build_ui()
         self._poll_queue()
         self._auto_fill_paths()
+        if not self.db_var.get():
+            self.root.after_idle(self._prompt_card_setup)
 
     def _setup_styles(self):
         style = ttk.Style()
@@ -748,6 +750,16 @@ class AMRSearchApp:
             f'CARD selected: {current}',
             f'NCBI 16S package data: {species}',
         ]), parent=self.root)
+
+    def _prompt_card_setup(self):
+        if messagebox.askyesno(
+            'Initial Setup',
+            f'AMR searches need the CARD reference database. Download CARD {CARD_VERSION} '
+            'from McMaster University and set up the AMR database and ARO index now?\n\n'
+            f'You can also choose Set up CARD {CARD_VERSION} in the Files panel later.',
+            parent=self.root,
+        ):
+            self._setup_card()
 
     def _setup_card(self):
         if self.run_btn.instate(['disabled']):
