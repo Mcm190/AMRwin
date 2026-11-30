@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=AMRWin
+Comment=Search sequences for antimicrobial resistance genes
+Exec=AppRun
+Icon=amrwin
+Terminal=false
+Categories=Science;Biology;

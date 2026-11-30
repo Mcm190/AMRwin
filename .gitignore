@@ -14,10 +14,12 @@ dist/AMRSearch_portable.exe
 dist/_internal/
 dist/AMRSearch/
 dist/AMRSearch.exe
+dist/*.AppImage
 
 # Pre-built BLAST databases (rebuild via loaders/build_amr_db.py)
 amr_db.n*
 amr_db_aro_index.tsv
+amr_db_version.txt
 amr_db_sequences.fna
 species_db/
 

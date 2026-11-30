@@ -228,11 +228,17 @@ def max_seq_len(fasta: Path) -> int:
     return max(max_len, cur_len)
 
 
+def blast_db_arg(db: Path) -> str:
+    # BLAST parses database names as a space-separated list inside -db.
+    value = str(db)
+    return f'"{value}"' if any(char.isspace() for char in value) else value
+
+
 def run_blast(fasta: Path, db: Path, out_tsv: Path, workers: int, evalue: float) -> None:
     cmd = [
         'blastn',
         '-query',       str(fasta),
-        '-db',          str(db),
+        '-db',          blast_db_arg(db),
         '-out',         str(out_tsv),
         '-outfmt',      f'6 {" ".join(BLAST_FIELDS)}',
         '-evalue',      str(evalue),
@@ -389,7 +395,7 @@ def print_summary(results: list[dict], total_reads: int, out_path: Path,
 def write_tsv(results: list[dict], path: Path) -> None:
     if not results:
         return
-    with open(path, 'w', newline='') as f:
+    with open(path, 'w', newline='', encoding='utf-8') as f:
         writer = csv.DictWriter(f, fieldnames=list(results[0].keys()), delimiter='\t')
         writer.writeheader()
         writer.writerows(results)

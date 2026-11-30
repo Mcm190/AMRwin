@@ -1,16 +1,15 @@
 # AMRWin - Antimicrobial Resistance Gene Search for Windows/Linux
 
-A standalone Windows desktop application for detecting antimicrobial resistance (AMR) genes in DNA sequences. Drop in a genome assembly, FASTQ reads, or a Sanger AB1 file and AMRWin runs BLAST+ against the CARD database, colour-codes hits by drug class, identifies the bacterial species from 16S reads, and exports results to TSV or Excel. Everything is bundled: no Python, no BLAST+ installation, no database setup required.
-
----
+AMRWin searches FASTA assemblies, FASTQ reads, and Sanger AB1 files for antimicrobial resistance genes using BLAST+ and the Comprehensive Antibiotic Resistance Database (CARD). The desktop app can also identify bacterial species from 16S rRNA reads and export TSV and Excel reports.
 
 ## Download
 
-Get the latest self-contained Windows executable from the [Releases](https://github.com/Mcm190/AMRwin/releases/latest) page.
+Get the Windows EXE or Linux AppImage from the [latest release](https://github.com/Mcm190/AMRwin/releases/latest). Both are x86-64 and include BLAST+ and the NCBI 16S database.
 
-`AMRSearch_portable.exe` - double-click to run, no installer or admin rights needed. Extracts alongside itself on first launch.
+- **Windows** — Open `AMRSearch_portable.exe` in a writable folder. It extracts the app alongside itself and launches it.
+- **Linux** — Run `chmod +x AMRWin-x86_64.AppImage` and then `./AMRWin-x86_64.AppImage`. On systems without FUSE, use `./AMRWin-x86_64.AppImage --appimage-extract-and-run`. Reports default to `~/.local/share/amrwin/reports`, or `$XDG_DATA_HOME/amrwin/reports` if set.
 
----
+In the release app, click **Set up CARD 4.0.2** once to download the dataset directly from McMaster and build a local BLAST database. You can search offline after setup. **Help → About AMRWin** shows the bundled NCBI 16S build date and the selected CARD version. Local builds also show the bundled CARD version. [CARD terms of use](https://card.mcmaster.ca/about)
 
 ## Screenshots
 
@@ -30,7 +29,7 @@ Get the latest self-contained Windows executable from the [Releases](https://git
 
 ## Features
 
-- **Drag-and-drop input** - FASTA (assemblies or amplicons), FASTQ short reads, and Sanger AB1 files
+- **Sequence input** - FASTA (assemblies or amplicons), FASTQ short reads, and Sanger AB1 files
 - **CARD BLAST search** - nucleotide BLAST against homolog and chromosomal variant resistance models
 - **Colour-coded results** - hits ranked by clinical priority (carbapenems, colistin, glycopeptides, fluoroquinolones, and more)
 - **Speciation** - optional 16S rRNA BLAST assigns a species call with identity statistics
@@ -38,7 +37,7 @@ Get the latest self-contained Windows executable from the [Releases](https://git
 - **Configurable thresholds** - identity %, query coverage %, gene coverage %, e-value, and thread count
 - **Export** - TSV and formatted Excel workbooks with conditional formatting
 - **CLI mode** - `amr_search.py` for headless / scripted pipelines (rich terminal output)
-- **Fully self-contained** - BLAST+ binaries and both databases bundled inside the exe
+- **Portable desktop builds** - native BLAST+ and a local 16S database for Windows and Linux
 
 ---
 
@@ -55,8 +54,8 @@ Input file (FASTA / FASTQ / AB1)
         |
         v
   Auto-detect mode
-  max seq length >= 10 kb -> assembly blastn (task=blastn)
-  otherwise               -> read blastn     (task=blastn-short)
+  max seq length >= 10 kb -> filter by gene coverage
+  otherwise               -> filter by query coverage
         |
         v
   blastn vs CARD nucleotide database
@@ -78,81 +77,87 @@ Input file (FASTA / FASTQ / AB1)
 
 ### CARD Database
 
-The bundled AMR database is built from the [CARD broadstreet release](https://card.mcmaster.ca/download) using `loaders/build_amr_db.py`. It includes:
-
-- **Homolog models** - acquired resistance genes (ESBLs, carbapenemases, MCR, etc.)
-- **Variant models** - chromosomal mutations conferring resistance (gyrA, parC, OmpK, etc.)
-
-The ARO index (`amr_db_aro_index.tsv`) maps BLAST subject IDs to gene names, drug classes, resistance mechanisms, and AMR gene families.
+AMRWin v1.0.1 uses CARD Broad Street 4.0.2, released in August 2026. The default database combines nucleotide reference sequences from the protein homolog and protein variant models. The ARO index adds gene names, drug classes, resistance mechanisms, and gene families. A variant-model hit reports a reference alignment. Confirming a specific resistance mutation requires mutation-aware analysis. [CARD downloads](https://card.mcmaster.ca/download)
 
 ### Species Identification
 
-When speciation is enabled the app runs `blastn` against the NCBI 16S ribosomal RNA database. All high-identity hits are grouped by species; the result with the most supporting sequences and the highest average identity is called as the species. The bundled 16S DB can be updated at any time from within the GUI (Settings > Download 16S DB).
+The desktop app can compare reads to the NCBI 16S ribosomal RNA database. It groups matching reads by species and reports the top species with support and identity statistics. Clear the **Species DB (16S)** field to run only the AMR search.
 
----
+## Build on Linux
 
-## Running from Source
+These commands use Ubuntu 22.04 or newer on x86-64. The local install script downloads the current CARD and NCBI 16S datasets, builds the CARD index, and bakes both databases into a local AppImage. Run it again to refresh both datasets. Check the bundled versions under **Help → About AMRWin**.
 
-Requires Python 3.10+, BLAST+ on PATH, and the pre-built AMR database files.
+```bash
+sudo apt update
+sudo apt install git curl ca-certificates python3 python3-venv python3-tk libgomp1 desktop-file-utils
 
-```powershell
-# 1. Clone and enter the repo
 git clone https://github.com/Mcm190/AMRwin.git
 cd AMRwin
+python3 -m venv .venv
+.venv/bin/python packaging/build_local.py
+./dist/AMRWin-x86_64.AppImage
+```
 
-# 2. Run the setup script (creates venv, installs deps, checks BLAST+)
+### Run from source on Linux
+
+Use this setup for the GUI or CLI without packaging an AppImage.
+
+```bash
+sudo apt install ncbi-blast+ python3-tk
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python loaders/build_amr_db.py --out amr_db
+.venv/bin/python amr_search_gui.py
+```
+
+### Run from source or build on Windows
+
+Install Python 3.10+ with Tcl/Tk and BLAST+ on PATH for source use. Run these commands from the repo.
+
+```powershell
 powershell -ExecutionPolicy Bypass -File setup.ps1
-
-# 3. Build the CARD database (downloads ~100 MB from card.mcmaster.ca)
 .venv\Scripts\python.exe loaders\build_amr_db.py --out amr_db
-
-# 4. Launch the GUI
-run_gui.bat
-# or
 .venv\Scripts\python.exe amr_search_gui.py
 ```
 
-**CLI usage**
-
-```
-.venv\Scripts\python.exe amr_search.py --input reads.fasta --db amr_db
-.venv\Scripts\python.exe amr_search.py --input reads.fastq --db amr_db --out results.tsv
-.venv\Scripts\python.exe amr_search.py --input sanger.ab1  --db amr_db --min-identity 90
-```
-
----
-
-## Rebuilding the AMR Database
+Install [NSIS](https://nsis.sourceforge.io/) and run the install script with `-BuildApp` to fetch and bake both current databases into a local portable EXE.
 
 ```powershell
-# Download latest CARD release and build BLAST DB (homolog + variant models)
-python loaders\build_amr_db.py --out amr_db
-
-# Acquired genes only
-python loaders\build_amr_db.py --out amr_db --models homolog
-
-# All three model types
-python loaders\build_amr_db.py --out amr_db --models homolog,variant,overexpression
+powershell -ExecutionPolicy Bypass -File setup.ps1 -BuildApp
+.\dist\AMRSearch_portable.exe
 ```
 
-Requires `makeblastdb` (part of BLAST+) on PATH.
+The [GitHub Actions build](https://github.com/Mcm190/AMRwin/actions/workflows/build.yml) produces the public Windows and Linux packages. The local build script is for building from copies of the data you download for your own use.
 
----
+## CLI Usage
 
-## Building the Portable Executable
+Run `amr_search.py` with Python from the source checkout after installing the requirements and building the CARD database. The database argument takes the file prefix, for example `amr_db` for `amr_db.nin`. On Windows, use `.venv\Scripts\python.exe` in place of `.venv/bin/python`.
 
-```powershell
-# Build with PyInstaller (ONEDIR)
-.venv\Scripts\pyinstaller.exe amr_search_gui.spec
+```bash
+# Search the included sample
+.venv/bin/python amr_search.py --input test_samples.fasta --db amr_db
 
-# Package into a single self-extracting exe with NSIS
-makensis AMRSearch.nsi
-# Output: dist\AMRSearch_portable.exe
+# Search FASTQ reads and choose both report paths
+.venv/bin/python amr_search.py --input reads.fastq --db amr_db \
+    --out reads.tsv --xlsx reads.xlsx --workers 4
+
+# Force assembly mode on a contig file and require 90% gene coverage
+.venv/bin/python amr_search.py --input assembly.fasta --db amr_db \
+    --assembly --min-identity 90 --min-gene-coverage 90
+
+.venv/bin/python amr_search.py --help
 ```
 
-Requires [NSIS](https://nsis.sourceforge.io/) for the final packaging step.
+By default, reports go under `reports/` and the ARO index is read from `<db>_aro_index.tsv`. Use `--index` to supply its path explicitly. Read mode applies `--min-coverage` to query coverage. Assembly mode applies `--min-gene-coverage` to reference coverage and is selected automatically for inputs with any sequence at least 10 kb long.
 
----
+### Rebuild the source database
+
+```bash
+# Fetch the current CARD release from McMaster
+.venv/bin/python loaders/build_amr_db.py --latest --out amr_db
+
+# Build only the protein homolog models from the v1.0.1 CARD release
+.venv/bin/python loaders/build_amr_db.py --models homolog --out amr_db
+```
 
 ## References
 

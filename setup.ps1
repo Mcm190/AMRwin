@@ -1,6 +1,8 @@
 # setup.ps1 - Windows setup for AMR Search GUI
 # Run once: powershell -ExecutionPolicy Bypass -File setup.ps1
 
+param([switch]$BuildApp)
+
 Write-Host ""
 Write-Host "=================================================="
 Write-Host "   AMR Search GUI - Windows Setup" -ForegroundColor Cyan
@@ -75,6 +77,11 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 Write-Host "[OK] Python packages installed." -ForegroundColor Green
+
+if ($BuildApp) {
+    & .\.venv\Scripts\python.exe packaging\build_local.py
+    exit $LASTEXITCODE
+}
 
 # 5. Check BLAST+
 Write-Host ""

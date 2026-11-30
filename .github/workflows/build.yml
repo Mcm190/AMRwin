@@ -1,0 +1,86 @@
+name: Build desktop releases
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: '1'
+
+jobs:
+  desktop:
+    name: ${{ matrix.platform }} x86-64
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Windows
+            runner: windows-2022
+            asset: AMRSearch_portable.exe
+          - platform: Linux
+            runner: ubuntu-22.04
+            asset: AMRWin-x86_64.AppImage
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: pip
+      - if: runner.os == 'Linux'
+        name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libtk8.6 libtcl8.6 libgomp1 desktop-file-utils xvfb
+      - name: Install Python dependencies
+        run: python -m pip install -r requirements.txt pyinstaller==6.19.0
+      - name: Prepare BLAST+ and NCBI 16S
+        run: python packaging/prepare_bundle.py
+      - name: Test CARD setup and CLI reports
+        run: python packaging/check_card.py
+      - name: Freeze the desktop app
+        run: python -m PyInstaller --noconfirm amr_search_gui.spec
+      - if: runner.os == 'Windows'
+        name: Build and verify portable EXE
+        shell: pwsh
+        run: |
+          & "${env:ProgramFiles(x86)}\NSIS\makensis.exe" AMRSearch.nsi
+          if ($LASTEXITCODE -ne 0) { throw "NSIS exited with $LASTEXITCODE" }
+          $smoke = Join-Path $env:RUNNER_TEMP 'amrwin-exe'
+          New-Item -ItemType Directory $smoke | Out-Null
+          Copy-Item dist\AMRSearch_portable.exe $smoke
+          $unpack = Start-Process "$smoke\AMRSearch_portable.exe" -PassThru
+          if (-not $unpack.WaitForExit(60000) -or $unpack.ExitCode -ne 0) {
+            throw 'Portable EXE failed to unpack'
+          }
+          Push-Location $smoke
+          try {
+            $app = Get-Process AMRSearch -ErrorAction Stop
+            Start-Sleep -Seconds 3
+            if ($app.HasExited) { throw 'Packaged GUI exited on launch' }
+            & .\_internal\bin\blastdbcmd.exe -db _internal\species_db\16S_ribosomal_RNA -info
+            if ($LASTEXITCODE -ne 0) { throw 'Packaged 16S database failed to open' }
+          } finally {
+            Get-Process AMRSearch -ErrorAction SilentlyContinue | Stop-Process
+            Pop-Location
+          }
+      - if: runner.os == 'Linux'
+        name: Build and verify AppImage
+        run: |
+          bash packaging/linux/build_appimage.sh
+          image="$PWD/dist/AMRWin-x86_64.AppImage"
+          cd "$RUNNER_TEMP"
+          "$image" --appimage-extract > /dev/null
+          ./squashfs-root/_internal/bin/blastdbcmd \
+            -db "$PWD/squashfs-root/_internal/species_db/16S_ribosomal_RNA" -info
+          status=0
+          xvfb-run -a timeout 10 "$image" --appimage-extract-and-run || status=$?
+          test "$status" = 124
+      - name: Upload release asset
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.platform }}-x86_64
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error

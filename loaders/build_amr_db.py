@@ -1,6 +1,6 @@
 """Download CARD and build a nucleotide BLAST database for AMR gene detection.
 
-Downloads the latest CARD broadstreet release, extracts nucleotide FASTA files
+Downloads the CARD Broad Street release, extracts nucleotide FASTA files
 for homolog and variant resistance models, concatenates them, and runs makeblastdb.
 The ARO index (gene name, drug class, resistance mechanism) is saved alongside the
 database for use by amr_search.py.
@@ -12,7 +12,8 @@ Usage:
 """
 
 import argparse
-import io
+import hashlib
+import json
 import shutil
 import subprocess
 import sys
@@ -22,7 +23,11 @@ import time
 import urllib.request
 from pathlib import Path
 
-CARD_URL = 'https://card.mcmaster.ca/latest/data'
+CARD_VERSION = '4.0.2'
+CARD_URL = f'https://card.mcmaster.ca/download/0/broadstreet-v{CARD_VERSION}.tar.bz2'
+CARD_SHA256 = '94b89501fc26daafbe65e4151c17a8b007dc1272c4f8201737e44e44cdd4c065'
+CARD_LATEST_URL = 'https://card.mcmaster.ca/latest/data'
+DEFAULT_MODELS = ('homolog', 'variant')
 
 # FASTA files inside the CARD tarball to include in the DB
 NUCLEOTIDE_MODELS = {
@@ -34,40 +39,26 @@ NUCLEOTIDE_MODELS = {
 ARO_INDEX_NAME = 'aro_index.tsv'
 
 
-def download_card(dest: Path) -> Path:
-    print(f"Downloading latest CARD release from {CARD_URL} …")
+def download_card(dest: Path, url: str) -> Path:
+    print(f'Downloading CARD from {url}', flush=True)
+    tarball = dest / 'card-data.tar.bz2'
     for attempt in range(5):
         try:
-            with urllib.request.urlopen(CARD_URL, timeout=120) as r:
-                total = int(r.headers.get('Content-Length', 0))
-                downloaded = 0
-                buf = io.BytesIO()
-                chunk = 1 << 20  # 1 MB
-                while True:
-                    block = r.read(chunk)
-                    if not block:
-                        break
-                    buf.write(block)
-                    downloaded += len(block)
-                    if total:
-                        pct = 100 * downloaded / total
-                        mb  = downloaded / (1 << 20)
-                        print(f"  {mb:.1f} MB / {total / (1 << 20):.1f} MB  ({pct:.0f}%)",
-                              end='\r', flush=True)
-            print()
-            tarball = dest / 'card-data.tar.bz2'
-            tarball.write_bytes(buf.getvalue())
-            return tarball
-        except Exception as e:
+            with urllib.request.urlopen(url, timeout=30) as response, tarball.open('wb') as file:
+                shutil.copyfileobj(response, file)
+            break
+        except OSError as e:
             if attempt == 4:
-                print(f"\nFailed to download CARD after 5 attempts: {e}", file=sys.stderr)
                 raise
             delay = 2 ** (attempt + 1)
-            print(f"\n  Download failed ({e}), retrying in {delay}s… ({attempt+1}/5)", flush=True)
+            print(f'Download failed ({e}), retrying in {delay}s', flush=True)
             time.sleep(delay)
+    if url == CARD_URL and hashlib.sha256(tarball.read_bytes()).hexdigest() != CARD_SHA256:
+        raise ValueError(f'CARD {CARD_VERSION} download failed checksum verification')
+    return tarball
 
 
-def extract_card(tarball: Path, models: list[str], out_fasta: Path, aro_index_out: Path) -> None:
+def extract_card(tarball: Path, models: tuple[str, ...], out_fasta: Path, aro_index_out: Path) -> None:
     targets = {NUCLEOTIDE_MODELS[m] for m in models} | {ARO_INDEX_NAME}
     found   = set()
 
@@ -88,23 +79,66 @@ def extract_card(tarball: Path, models: list[str], out_fasta: Path, aro_index_ou
                     print(f"  extracted: {name}")
 
     missing = targets - found
-    if ARO_INDEX_NAME in missing:
-        print(f"WARNING: {ARO_INDEX_NAME} not found in tarball — annotation will be unavailable",
-              file=sys.stderr)
-        missing.discard(ARO_INDEX_NAME)
     if missing:
-        print(f"WARNING: FASTA files not found in tarball: {missing}", file=sys.stderr)
+        raise ValueError(f'Missing CARD archive files: {", ".join(sorted(missing))}')
 
 
-def makeblastdb(fasta: Path, out: Path) -> None:
+def card_archive_version(tarball: Path) -> str:
+    with tarfile.open(tarball, 'r:bz2') as archive:
+        member = next(m for m in archive if Path(m.name).name == 'card.json')
+        with archive.extractfile(member) as file:
+            return json.load(file)['_version']
+
+
+def makeblastdb(fasta: Path, out: Path, executable: str = 'makeblastdb',
+                env: dict[str, str] | None = None) -> None:
+    fasta = fasta.resolve()
+    out = out.resolve()
+    # BLAST interprets spaces in -in as separators between input files.
+    infile = fasta.name if fasta.parent == out.parent else str(fasta)
+    if any(char.isspace() for char in infile):
+        infile = f'"{infile}"'
     cmd = [
-        'makeblastdb', '-in', str(fasta), '-dbtype', 'nucl',
-        '-out', str(out),
+        executable, '-in', infile, '-dbtype', 'nucl',
+        '-out', out.name,
         '-title', 'CARD_AMR_genes',
     ]
-    print(f"\nBuilding BLAST DB: {' '.join(cmd)}")
-    subprocess.run(cmd, check=True)
+    print(f'Building BLAST DB at {out}', flush=True)
+    result = subprocess.run(
+        cmd, cwd=out.parent, env=env, capture_output=True, text=True, errors='replace',
+        creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0,
+    )
+    if result.returncode:
+        # BLAST+ can finish writing the DB, then fail its reopen check on a spaced path.
+        if 'No alias or index file found' not in result.stderr or not any(c.isspace() for c in str(out)):
+            raise RuntimeError(result.stderr.strip() or result.stdout.strip())
+        dbcmd = Path(executable).with_name('blastdbcmd' + Path(executable).suffix)
+        subprocess.run([dbcmd, '-db', f'"{out}"', '-info'], env=env, check=True,
+                       capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0)
+    print(result.stdout, end='')
     print(f"BLAST DB ready at: {out}*")
+
+
+def build_card_db(out: Path, *, models: tuple[str, ...] = DEFAULT_MODELS,
+                  url: str = CARD_URL, executable: str = 'makeblastdb',
+                  env: dict[str, str] | None = None) -> None:
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='card_', dir=out.parent) as tmp:
+        stage = Path(tmp)
+        stage_out = stage / out.name
+        fasta = stage / f'{out.name}_sequences.fna'
+        index = stage / f'{out.name}_aro_index.tsv'
+        tarball = download_card(stage, url)
+        extract_card(tarball, models, fasta, index)
+        with fasta.open(encoding='utf-8') as file:
+            seq_count = sum(line.startswith('>') for line in file)
+        print(f'{seq_count:,} CARD reference sequences', flush=True)
+        makeblastdb(fasta, stage_out, executable, env)
+        version = CARD_VERSION if url == CARD_URL else card_archive_version(tarball)
+        (stage / f'{out.name}_version.txt').write_text(f'{version}\n', encoding='utf-8')
+        tarball.unlink()
+        for file in stage.iterdir():
+            file.replace(out.parent / file.name)
 
 
 def main():
@@ -118,15 +152,19 @@ def main():
                          'variant = chromosomal mutations (gyrA, parC, etc).')
     ap.add_argument('--fasta', default=None,
                     help='Skip download and use this already-extracted FASTA file')
+    ap.add_argument('--latest', action='store_true',
+                    help=f'Download the current CARD release (default: CARD {CARD_VERSION})')
     ap.add_argument('--dry-run', action='store_true',
                     help='Show what would be downloaded/built, then exit')
     args = ap.parse_args()
 
-    models = [m.strip() for m in args.models.split(',') if m.strip()]
+    models = tuple(dict.fromkeys(m.strip() for m in args.models.split(',') if m.strip()))
     bad = [m for m in models if m not in NUCLEOTIDE_MODELS]
     if bad:
         print(f"Unknown model type(s): {bad}. Choose from: {list(NUCLEOTIDE_MODELS)}", file=sys.stderr)
         sys.exit(1)
+    if not models and not args.fasta:
+        ap.error('--models must contain at least one model')
 
     out       = Path(args.out)
     out_fasta = Path(str(out) + '_sequences.fna')
@@ -142,17 +180,11 @@ def main():
         return
 
     if args.fasta:
+        out.parent.mkdir(parents=True, exist_ok=True)
         makeblastdb(Path(args.fasta), out)
         return
 
-    with tempfile.TemporaryDirectory(prefix='card_download_') as tmp_str:
-        tmp = Path(tmp_str)
-        tarball = download_card(tmp)
-        extract_card(tarball, models, out_fasta, aro_index)
-
-    seq_count = sum(1 for line in open(out_fasta) if line.startswith('>'))
-    print(f"\n{seq_count:,} sequences written to {out_fasta}")
-    makeblastdb(out_fasta, out)
+    build_card_db(out, models=models, url=CARD_LATEST_URL if args.latest else CARD_URL)
 
 
 if __name__ == '__main__':

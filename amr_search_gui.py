@@ -5,14 +5,13 @@ from tkinter import ttk, filedialog, messagebox, scrolledtext
 import threading
 import queue
 import os
+import shutil
 import subprocess
 import sys
 import csv
 import tempfile
 import time
 import re
-import urllib.request
-import tarfile
 from pathlib import Path
 from collections import Counter
 
@@ -24,14 +23,25 @@ else:
     _BASE = Path(__file__).parent
     _SRC  = _BASE
 
+if sys.platform == 'win32':
+    _DATA = Path(os.environ.get('LOCALAPPDATA') or Path.home()) / 'AMRWin'
+    _BLAST_SUFFIX = '.exe'
+else:
+    _DATA = Path(os.environ.get('XDG_DATA_HOME') or Path.home() / '.local' / 'share') / 'amrwin'
+    _BLAST_SUFFIX = ''
+_REPORTS = (_DATA if os.environ.get('APPIMAGE') else _BASE) / 'reports'
+
 # ── import pure-logic functions from amr_search.py ──────────────────────────
 sys.path.insert(0, str(_SRC))
 from amr_search import (
     load_aro_index, parse_blast, write_tsv, write_xlsx,
-    ab1_to_fasta, BLAST_FIELDS,
+    ab1_to_fasta, blast_db_arg, BLAST_FIELDS,
     DEFAULT_IDENTITY, DEFAULT_QCOVS, DEFAULT_SCOVS, DEFAULT_EVALUE,
     DEFAULT_WORKERS, ASSEMBLY_SEQ_LEN_THRESHOLD,
 )
+from loaders.build_amr_db import CARD_VERSION, build_card_db
+
+_CARD_DB = _DATA / 'card' / CARD_VERSION / 'amr_db'
 
 # ── constants ────────────────────────────────────────────────────────────────
 DRUG_COLOR_MAP: dict[str, str] = {
@@ -76,7 +86,6 @@ SPECIES_COL_DEFS = [
     ('Top Hit ID',  200, False),
 ]
 
-SPECIES_DB_URL = "https://ftp.ncbi.nlm.nih.gov/blast/db/16S_ribosomal_RNA.tar.gz"
 SPECIES_FIELDS = 'qseqid sseqid pident length qcovs evalue bitscore stitle'
 
 
@@ -143,11 +152,23 @@ def parse_species_name(stitle: str) -> str:
     return ' '.join(words[:2]) if len(words) >= 2 else words[0]
 
 
-def _blastn_exe(blastn_path: str) -> list[str]:
-    """Return blastn command prefix, finding bundled exe if needed."""
-    if Path(blastn_path).exists():
-        return [blastn_path]
-    return [blastn_path]  # hope it's on PATH
+def _blast_tool(name: str) -> str:
+    for base in (_SRC, _BASE):
+        tool = base / 'bin' / f'{name}{_BLAST_SUFFIX}'
+        if tool.is_file():
+            return str(tool.resolve())
+    return shutil.which(name) or name
+
+
+def _tool_env(executable: str) -> dict[str, str] | None:
+    if (sys.platform != 'linux' or not getattr(sys, 'frozen', False)
+            or Path(executable).resolve().parent == _SRC / 'bin'):
+        return None
+    env = os.environ.copy()
+    env.pop('LD_LIBRARY_PATH', None)
+    if 'LD_LIBRARY_PATH_ORIG' in env:
+        env['LD_LIBRARY_PATH'] = env['LD_LIBRARY_PATH_ORIG']
+    return env
 
 
 # ── AMR search worker ─────────────────────────────────────────────────────────
@@ -230,7 +251,7 @@ class SearchWorker(threading.Thread):
             blastn = p.get('blastn_path') or 'blastn'
 
             cmd = [
-                blastn, '-query', str(fasta), '-db', str(db_path),
+                blastn, '-query', str(fasta), '-db', blast_db_arg(db_path),
                 '-out', str(blast_out),
                 '-outfmt', f'6 {" ".join(BLAST_FIELDS)}',
                 '-evalue', str(p['evalue']),
@@ -242,6 +263,7 @@ class SearchWorker(threading.Thread):
             proc = subprocess.Popen(
                 cmd, stderr=subprocess.PIPE, stdout=subprocess.PIPE,
                 creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0,
+                env=_tool_env(blastn),
             )
             while proc.poll() is None:
                 self.emit('progress', value=-1,
@@ -321,7 +343,7 @@ class SpeciationWorker(threading.Thread):
             cmd = [
                 blastn,
                 '-query',           str(fasta),
-                '-db',              str(sp_db),
+                '-db',              blast_db_arg(sp_db),
                 '-out',             str(sp_out),
                 '-outfmt',          f'6 {SPECIES_FIELDS}',
                 '-evalue',          '1e-6',
@@ -337,6 +359,7 @@ class SpeciationWorker(threading.Thread):
             proc = subprocess.Popen(
                 cmd, stderr=subprocess.PIPE, stdout=subprocess.PIPE,
                 creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0,
+                env=_tool_env(blastn),
             )
             while proc.poll() is None:
                 self.emit('progress', value=-1,
@@ -374,55 +397,36 @@ class SpeciationWorker(threading.Thread):
             self.emit('done', hits=hits, elapsed=elapsed)
 
 
-# ── 16S DB download worker ────────────────────────────────────────────────────
+# ── CARD setup worker ──────────────────────────────────────────────────────────
 
-class DownloadWorker(threading.Thread):
-    def __init__(self, url: str, dest_dir: Path, msg_queue: queue.Queue):
+class CardSetupWorker(threading.Thread):
+    def __init__(self, msg_queue: queue.Queue):
         super().__init__(daemon=True)
-        self.url      = url
-        self.dest_dir = dest_dir
-        self.q        = msg_queue
-
-    def emit(self, kind: str, **data):
-        self.q.put({'kind': 'dl_' + kind, **data})
+        self.q = msg_queue
 
     def run(self):
         try:
-            self._run()
+            self._install()
         except Exception as exc:
-            self.emit('error', msg=str(exc))
+            self.q.put({'kind': 'card_error', 'msg': str(exc)})
+        else:
+            self.q.put({'kind': 'card_done'})
 
-    def _run(self):
-        self.dest_dir.mkdir(parents=True, exist_ok=True)
-        fname     = self.url.split('/')[-1]
-        dest_file = self.dest_dir / fname
-
-        self.emit('log', msg=f"Downloading {fname} (~150 MB)...")
-
-        def hook(count, block, total):
-            if total > 0:
-                pct = min(85, int(count * block * 85 / total))
-                mb  = count * block / 1_048_576
-                self.emit('progress', value=pct, msg=f"Downloading: {mb:.0f} MB")
-
-        urllib.request.urlretrieve(self.url, dest_file, hook)
-        self.emit('log', msg="Download complete. Extracting...")
-        self.emit('progress', value=88, msg="Extracting database files...")
-
-        with tarfile.open(dest_file, 'r:gz') as tar:
-            tar.extractall(self.dest_dir)
-        dest_file.unlink()
-
-        # Find the DB prefix (any .nin file)
-        db_prefix = ''
-        for f in self.dest_dir.iterdir():
-            if f.suffix in ('.nin', '.ndb'):
-                db_prefix = str(f.with_suffix(''))
-                break
-
-        self.emit('log', msg=f"16S DB ready: {db_prefix}")
-        self.emit('progress', value=100, msg="Download complete")
-        self.emit('done', db_prefix=db_prefix)
+    def _install(self):
+        if _CARD_DB.with_suffix('.nin').is_file():
+            return
+        dest = _CARD_DB.parent
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='card_', dir=dest.parent) as tmp:
+            stage = Path(tmp) / dest.name
+            executable = _blast_tool('makeblastdb')
+            build_card_db(stage / _CARD_DB.name, executable=executable, env=_tool_env(executable))
+            (stage / f'{_CARD_DB.name}_sequences.fna').unlink()
+            try:
+                stage.replace(dest)
+            except OSError:
+                if not _CARD_DB.with_suffix('.nin').is_file():
+                    raise
 
 
 # ── main application ──────────────────────────────────────────────────────────
@@ -469,6 +473,12 @@ class AMRSearchApp:
     # ── UI ────────────────────────────────────────────────────────────────
 
     def _build_ui(self):
+        menu = tk.Menu(self.root)
+        help_menu = tk.Menu(menu, tearoff=False)
+        help_menu.add_command(label='About AMRWin', command=self._show_about)
+        menu.add_cascade(label='Help', menu=help_menu)
+        self.root.configure(menu=menu)
+
         paned = ttk.PanedWindow(self.root, orient=tk.HORIZONTAL)
         paned.pack(fill=tk.BOTH, expand=True, padx=6, pady=6)
 
@@ -508,6 +518,9 @@ class AMRSearchApp:
             row.pack(fill=tk.X, pady=(0, 4))
             ttk.Entry(row, textvariable=var).pack(side=tk.LEFT, fill=tk.X, expand=True)
             ttk.Button(row, text="...", width=3, command=cmd).pack(side=tk.LEFT, padx=(3, 0))
+
+        self.card_btn = ttk.Button(frm, text=f"Set up CARD {CARD_VERSION}", command=self._setup_card)
+        self.card_btn.pack(anchor=tk.W, pady=(0, 4))
 
         # Species DB (bundled — user can override with custom DB)
         ttk.Separator(frm, orient=tk.HORIZONTAL).pack(fill=tk.X, pady=(2, 4))
@@ -677,28 +690,18 @@ class AMRSearchApp:
     # ── auto-fill ─────────────────────────────────────────────────────────
 
     def _auto_fill_paths(self):
-        for base in (_SRC, _BASE):
-            if (base / 'amr_db.nin').exists() or (base / 'amr_db.ndb').exists():
-                self.db_var.set(str(base / 'amr_db')); break
-        for base in (_SRC, _BASE):
-            idx = base / 'amr_db_aro_index.tsv'
-            if idx.exists():
-                self.index_var.set(str(idx)); break
-        self.outdir_var.set(str(_BASE / 'reports'))
+        for db in (_SRC / 'amr_db', _CARD_DB, _BASE / 'amr_db'):
+            if db.with_suffix('.nin').is_file() or db.with_suffix('.ndb').is_file():
+                self._select_card_db(db)
+                break
+        self.outdir_var.set(str(_REPORTS))
 
-        # blastn: bundled _SRC/bin/, then _BASE/bin/, then PATH, then installed
-        for base in (_SRC, _BASE):
-            b = base / 'bin' / 'blastn.exe'
-            if b.exists():
-                self.blastn_var.set(str(b)); break
-        else:
-            import shutil, glob as _g
-            if shutil.which('blastn'):
-                self.blastn_var.set('blastn')
-            else:
-                matches = _g.glob(r'C:\Program Files\NCBI\blast-*\bin\blastn.exe')
-                if matches:
-                    self.blastn_var.set(sorted(matches)[-1])
+        blastn = _blast_tool('blastn')
+        if sys.platform == 'win32' and blastn == 'blastn':
+            installed = sorted(Path(r'C:\Program Files\NCBI').glob('blast-*/bin/blastn.exe'))
+            if installed:
+                blastn = str(installed[-1])
+        self.blastn_var.set(blastn)
 
         # Species DB: bundled in _SRC/species_db (frozen) or project/species_db (source)
         sp_found = False
@@ -720,6 +723,39 @@ class AMRSearchApp:
                                           foreground='gray')
 
     # ── browse callbacks ──────────────────────────────────────────────────
+
+    def _select_card_db(self, db: Path):
+        self.db_var.set(str(db))
+        index = db.with_name(f'{db.name}_aro_index.tsv')
+        self.index_var.set(str(index) if index.is_file() else '')
+        if db == _CARD_DB:
+            self.card_btn.configure(text=f'Use CARD {CARD_VERSION}')
+
+    def _show_about(self):
+        def version(db: Path, default: str) -> str:
+            try:
+                return db.with_name(f'{db.name}_version.txt').read_text(encoding='utf-8').strip()
+            except OSError:
+                return default
+
+        card = version(_SRC / 'amr_db', f'{CARD_VERSION} available via setup')
+        species = version(_SRC / 'species_db' / '16S_ribosomal_RNA', 'Version unavailable')
+        selected_card = self.db_var.get().strip()
+        current = version(Path(selected_card), 'Version unavailable') if selected_card else 'Awaiting setup'
+        messagebox.showinfo('About AMRWin', '\n'.join([
+            'AMRWin',
+            f'CARD package data: {card}',
+            f'CARD selected: {current}',
+            f'NCBI 16S package data: {species}',
+        ]), parent=self.root)
+
+    def _setup_card(self):
+        if self.run_btn.instate(['disabled']):
+            return
+        self.card_btn.configure(state=tk.DISABLED)
+        self.run_btn.configure(state=tk.DISABLED)
+        self._update_progress(-1, f'Setting up CARD {CARD_VERSION}…')
+        CardSetupWorker(self._queue).start()
 
     def _browse_input(self):
         p = filedialog.askopenfilename(
@@ -773,7 +809,7 @@ class AMRSearchApp:
             messagebox.showerror("File not found", f"Input file not found:\n{inp}")
             return
         if not db:
-            messagebox.showerror("Missing AMR DB", "Please select the AMR BLAST database.")
+            messagebox.showerror("Missing AMR DB", f"Choose Set up CARD {CARD_VERSION} or select an AMR BLAST database.")
             return
         try:
             evalue = float(self.evalue_var.get())
@@ -781,7 +817,7 @@ class AMRSearchApp:
             messagebox.showerror("Bad e-value", "E-value must be a number (e.g. 1e-10).")
             return
 
-        outdir = Path(self.outdir_var.get().strip() or str(_BASE / 'reports'))
+        outdir = Path(self.outdir_var.get().strip() or str(_REPORTS))
         stem   = Path(inp).stem
         params = {
             'input':          inp,
@@ -816,11 +852,11 @@ class AMRSearchApp:
         self._worker.start()
 
     def _open_reports(self):
-        outdir = self.outdir_var.get().strip() or str(_BASE / 'reports')
+        outdir = self.outdir_var.get().strip() or str(_REPORTS)
         if sys.platform == 'win32':
             os.startfile(outdir)
         else:
-            subprocess.Popen(['xdg-open', outdir])
+            subprocess.Popen(['xdg-open', outdir], env=_tool_env('xdg-open'))
 
     # ── queue ─────────────────────────────────────────────────────────────
 
@@ -845,6 +881,17 @@ class AMRSearchApp:
             self._on_amr_done(msg)
         elif k == 'error':
             self._on_error(msg['msg'])
+        elif k in ('card_done', 'card_error'):
+            self.card_btn.configure(state=tk.NORMAL)
+            self.run_btn.configure(state=tk.NORMAL)
+            if k == 'card_done':
+                self._select_card_db(_CARD_DB)
+                self._update_progress(100, f'CARD {CARD_VERSION} ready')
+                self._log(f'CARD database ready: {_CARD_DB}')
+            else:
+                self._update_progress(0, 'CARD setup failed')
+                self._log(f"CARD setup failed: {msg['msg']}")
+                messagebox.showerror('CARD setup failed', msg['msg'])
 
         elif k == 'sp_log':
             self._log(msg['msg'])
