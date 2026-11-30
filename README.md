@@ -77,7 +77,7 @@ Input file (FASTA / FASTQ / AB1)
 
 ### CARD Database
 
-AMRWin v1.0.2 uses CARD Broad Street 4.0.2, released in August 2026. The default database combines nucleotide reference sequences from the protein homolog and protein variant models. The ARO index adds gene names, drug classes, resistance mechanisms, and gene families. A variant-model hit reports a reference alignment. Confirming a specific resistance mutation requires mutation-aware analysis. [CARD downloads](https://card.mcmaster.ca/download)
+AMRWin v1.0.3 uses CARD Broad Street 4.0.2, released in August 2026. The default database combines nucleotide reference sequences from the protein homolog and protein variant models. The ARO index adds gene names, drug classes, resistance mechanisms, and gene families. A variant-model hit reports a reference alignment. Confirming a specific resistance mutation requires mutation-aware analysis. [CARD downloads](https://card.mcmaster.ca/download)
 
 ### Species Identification
 

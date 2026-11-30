@@ -62,6 +62,15 @@ jobs:
             if ($app.HasExited) { throw 'Packaged GUI exited on launch' }
             & .\_internal\bin\blastdbcmd.exe -db _internal\species_db\16S_ribosomal_RNA -info
             if ($LASTEXITCODE -ne 0) { throw 'Packaged 16S database failed to open' }
+            foreach ($dll in 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll') {
+              $info = (Get-Item "_internal\bin\$dll" -ErrorAction Stop).VersionInfo
+              if ([version]"$($info.FileMajorPart).$($info.FileMinorPart)" -lt [version]'14.40') {
+                throw "_internal\bin\$dll is $($info.FileVersion); BLAST+ needs 14.40 or newer"
+              }
+            }
+            Set-Content smoke.fa ">smoke`nACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT"
+            & .\_internal\bin\makeblastdb.exe -in smoke.fa -dbtype nucl -out smoke_db
+            if ($LASTEXITCODE -ne 0) { throw 'Packaged makeblastdb failed' }
           } finally {
             Get-Process AMRSearch -ErrorAction SilentlyContinue | Stop-Process
             Pop-Location

@@ -19,6 +19,11 @@ BLAST_SHA256 = {
     'win64': 'ccde8788641e8f4137536aaadedfeac2f3599dbbc6166e701b5d89d19fa79038',
 }
 SPECIES_PREFIX = '16S_ribosomal_RNA'
+# BLAST+ 2.17 is built with a toolset whose std::mutex needs msvcp140 14.40 or newer.
+# Windows loads DLLs from the executable's folder first, so a copy beside the tools
+# stops an older system-wide runtime from crashing them.
+VC_RUNTIME = ('msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')
+MIN_VC_RUNTIME = (14, 40)
 
 
 def download(url: str, sha256: str | None = None, *, refresh: bool = False) -> Path:
@@ -49,6 +54,27 @@ def copy_member(archive: tarfile.TarFile, member: tarfile.TarInfo, target: Path)
     target.chmod(member.mode & 0o777)
 
 
+def file_version(path: Path) -> tuple[int, int]:
+    script = (f"$v = (Get-Item -LiteralPath '{path}' -ErrorAction Stop).VersionInfo; "
+              "'{0}.{1}' -f $v.FileMajorPart, $v.FileMinorPart")
+    output = subprocess.check_output(['powershell', '-NoProfile', '-Command', script], text=True)
+    major, minor = output.strip().split('.')
+    return int(major), int(minor)
+
+
+def stage_vc_runtime(bin_dir: Path) -> None:
+    system = Path(os.environ['SystemRoot']) / 'System32'
+    for name in VC_RUNTIME:
+        source = system / name
+        version = file_version(source)
+        if version < MIN_VC_RUNTIME:
+            raise SystemExit(
+                f'{source} is version {version[0]}.{version[1]}. Install the latest Microsoft Visual C++ '
+                f'Redistributable (x64), which provides {MIN_VC_RUNTIME[0]}.{MIN_VC_RUNTIME[1]} or newer.'
+            )
+        shutil.copy2(source, bin_dir / name)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--local', action='store_true', help='Fetch current CARD and 16S for a local build')
@@ -71,6 +97,8 @@ def main() -> None:
                 copy_member(archive, member, BUNDLE / 'bin' / path.name)
             elif path.name == 'LICENSE':
                 copy_member(archive, member, BUNDLE / 'licenses' / 'NCBI-BLAST-LICENSE.txt')
+    if platform == 'win64':
+        stage_vc_runtime(BUNDLE / 'bin')
     with tarfile.open(species_archive, 'r|gz') as archive:
         for member in archive:
             name = PurePosixPath(member.name).name
