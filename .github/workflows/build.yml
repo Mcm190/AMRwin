@@ -38,7 +38,7 @@ jobs:
         run: python -m pip install -r requirements.txt pyinstaller==6.19.0
       - name: Prepare BLAST+ and NCBI 16S
         run: python packaging/prepare_bundle.py
-      - name: Test CARD setup and CLI reports
+      - name: Test local database setup and CLI reports
         run: python packaging/check_card.py
       - name: Freeze the desktop app
         run: python -m PyInstaller --noconfirm amr_search_gui.spec
