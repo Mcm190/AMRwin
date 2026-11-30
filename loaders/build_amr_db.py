@@ -22,6 +22,7 @@ import tarfile
 import tempfile
 import time
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 
 try:
@@ -43,18 +44,32 @@ NUCLEOTIDE_MODELS = {
 }
 
 ARO_INDEX_NAME = 'aro_index.tsv'
+ProgressCallback = Callable[[int | None, str], None]
 
 
-def download_card(dest: Path, url: str) -> Path:
+def download_card(dest: Path, url: str, progress: ProgressCallback | None = None) -> Path:
     print(f'Downloading CARD from {url}', flush=True)
     tarball = dest / 'card-data.tar.bz2'
     tls = ssl.create_default_context()
     if certifi is not None:
         tls.load_verify_locations(certifi.where())
     for attempt in range(5):
+        message = 'Downloading CARD…' if attempt == 0 else f'Retrying CARD download ({attempt + 1}/5)…'
+        if progress:
+            progress(None, message)
         try:
             with urllib.request.urlopen(url, timeout=30, context=tls) as response, tarball.open('wb') as file:
-                shutil.copyfileobj(response, file)
+                total = int(response.headers.get('Content-Length', 0))
+                downloaded = 0
+                last_value = -1
+                while block := response.read(64 * 1024):
+                    file.write(block)
+                    downloaded += len(block)
+                    if progress and total:
+                        value = min(75, 75 * downloaded // total)
+                        if value != last_value:
+                            progress(value, message)
+                            last_value = value
             break
         except OSError as e:
             if attempt == 4:
@@ -130,18 +145,22 @@ def makeblastdb(fasta: Path, out: Path, executable: str = 'makeblastdb',
 
 def build_card_db(out: Path, *, models: tuple[str, ...] = DEFAULT_MODELS,
                   url: str = CARD_URL, executable: str = 'makeblastdb',
-                  env: dict[str, str] | None = None) -> None:
+                  env: dict[str, str] | None = None, progress: ProgressCallback | None = None) -> None:
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='card_', dir=out.parent) as tmp:
         stage = Path(tmp)
         stage_out = stage / out.name
         fasta = stage / f'{out.name}_sequences.fna'
         index = stage / f'{out.name}_aro_index.tsv'
-        tarball = download_card(stage, url)
+        tarball = download_card(stage, url, progress)
+        if progress:
+            progress(80, 'Preparing CARD reference files and ARO index…')
         extract_card(tarball, models, fasta, index)
         with fasta.open(encoding='utf-8') as file:
             seq_count = sum(line.startswith('>') for line in file)
         print(f'{seq_count:,} CARD reference sequences', flush=True)
+        if progress:
+            progress(90, 'Building the AMR database…')
         makeblastdb(fasta, stage_out, executable, env)
         version = CARD_VERSION if url == CARD_URL else card_archive_version(tarball)
         (stage / f'{out.name}_version.txt').write_text(f'{version}\n', encoding='utf-8')

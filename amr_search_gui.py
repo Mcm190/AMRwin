@@ -420,13 +420,87 @@ class CardSetupWorker(threading.Thread):
         with tempfile.TemporaryDirectory(prefix='card_', dir=dest.parent) as tmp:
             stage = Path(tmp) / dest.name
             executable = _blast_tool('makeblastdb')
-            build_card_db(stage / _CARD_DB.name, executable=executable, env=_tool_env(executable))
+            build_card_db(stage / _CARD_DB.name, executable=executable,
+                          env=_tool_env(executable), progress=self._report_progress)
             (stage / f'{_CARD_DB.name}_sequences.fna').unlink()
             try:
                 stage.replace(dest)
             except OSError:
                 if not _CARD_DB.with_suffix('.nin').is_file():
                     raise
+
+    def _report_progress(self, value: int | None, message: str):
+        self.q.put({'kind': 'card_progress', 'value': value, 'msg': message})
+
+
+class CardSetupDialog(tk.Toplevel):
+    def __init__(self, parent: tk.Tk, start_setup, *, initial: bool):
+        super().__init__(parent)
+        self.withdraw()
+        self.transient(parent)
+        self.title('Initial Setup' if initial else 'CARD Setup')
+        self.resizable(False, False)
+
+        content = ttk.Frame(self, padding=18)
+        content.pack(fill=tk.BOTH, expand=True)
+        ttk.Label(content, text=f'CARD {CARD_VERSION}', font=('Segoe UI', 11, 'bold')).pack(anchor=tk.W)
+        self.status = tk.StringVar(value='Set up the CARD reference database to run AMR searches. '
+                                        'AMRWin downloads the data from McMaster University.')
+        ttk.Label(content, textvariable=self.status, wraplength=390).pack(anchor=tk.W, pady=(6, 12))
+        self.progress = ttk.Progressbar(content, length=390, maximum=100)
+        self.progress.pack(fill=tk.X)
+
+        buttons = ttk.Frame(content)
+        buttons.pack(fill=tk.X, pady=(14, 0))
+        self.dismiss = ttk.Button(buttons, text='Later', command=self.destroy)
+        self.dismiss.pack(side=tk.RIGHT)
+        self.start = ttk.Button(buttons, text=f'Set up CARD {CARD_VERSION}', command=start_setup)
+        self.start.pack(side=tk.RIGHT, padx=(0, 8))
+        self.protocol('WM_DELETE_WINDOW', self.dismiss.invoke)
+        self._map_binding = self.bind('<Map>', self._activate, add='+')
+        self.after_idle(self._show)
+
+    def _show(self):
+        self.update_idletasks()
+        parent = self.master
+        x = parent.winfo_rootx() + (parent.winfo_width() - self.winfo_reqwidth()) // 2
+        y = parent.winfo_rooty() + (parent.winfo_height() - self.winfo_reqheight()) // 2
+        self.geometry(f'{x:+d}{y:+d}')
+        self.deiconify()
+
+    def _activate(self, event):
+        if event.widget is self:
+            self.unbind('<Map>', self._map_binding)
+            self.lift(self.master)
+            self.grab_set()
+            if self.start.instate(['!disabled']):
+                self.start.focus_set()
+
+    def begin(self):
+        self.start.state(['disabled'])
+        self.dismiss.state(['disabled'])
+        self.update_progress(None, 'Starting CARD setup…')
+
+    def update_progress(self, value: int | None, message: str):
+        self.status.set(message)
+        self.progress.stop()
+        if value is None:
+            self.progress.configure(mode='indeterminate')
+            self.progress.start(12)
+        else:
+            self.progress.configure(mode='determinate', value=value)
+
+    def ready(self):
+        self.update_progress(100, 'Ready. The AMR database and ARO index are set up.')
+        self.start.pack_forget()
+        self.dismiss.configure(text='OK', state=tk.NORMAL)
+        self.dismiss.focus_set()
+        self.bind('<Return>', lambda _event: self.dismiss.invoke())
+
+    def failed(self, message: str):
+        self.update_progress(0, f'CARD setup failed.\n\n{message}')
+        self.start.configure(text='Retry', state=tk.NORMAL)
+        self.dismiss.configure(text='Close', state=tk.NORMAL)
 
 
 # ── main application ──────────────────────────────────────────────────────────
@@ -450,13 +524,14 @@ class AMRSearchApp:
         self._sp_sort_col  = ''
         self._sp_sort_rev  = False
         self._pending_speciation: dict | None = None
+        self._card_dialog: CardSetupDialog | None = None
 
         self._setup_styles()
         self._build_ui()
         self._poll_queue()
         self._auto_fill_paths()
         if not self.db_var.get():
-            self.root.after_idle(self._prompt_card_setup)
+            self._first_map_binding = self.root.bind('<Map>', self._after_first_map, add='+')
 
     def _setup_styles(self):
         style = ttk.Style()
@@ -751,22 +826,29 @@ class AMRSearchApp:
             f'NCBI 16S package data: {species}',
         ]), parent=self.root)
 
-    def _prompt_card_setup(self):
-        if messagebox.askyesno(
-            'Initial Setup',
-            f'AMR searches need the CARD reference database. Download CARD {CARD_VERSION} '
-            'from McMaster University and set up the AMR database and ARO index now?\n\n'
-            f'You can also choose Set up CARD {CARD_VERSION} in the Files panel later.',
-            parent=self.root,
-        ):
-            self._setup_card()
+    def _after_first_map(self, event):
+        if event.widget is self.root:
+            self.root.unbind('<Map>', self._first_map_binding)
+            self.root.after(180, self._offer_initial_setup)
 
-    def _setup_card(self):
+    def _offer_initial_setup(self):
+        if not self.db_var.get():
+            self._setup_card(initial=True)
+
+    def _setup_card(self, *, initial=False):
+        if self._card_dialog and self._card_dialog.winfo_exists():
+            self._card_dialog.lift(self.root)
+            return
         if self.run_btn.instate(['disabled']):
             return
+        self._card_dialog = CardSetupDialog(self.root, self._start_card_setup, initial=initial)
+        if not initial:
+            self._start_card_setup()
+
+    def _start_card_setup(self):
         self.card_btn.configure(state=tk.DISABLED)
         self.run_btn.configure(state=tk.DISABLED)
-        self._update_progress(-1, f'Setting up CARD {CARD_VERSION}…')
+        self._card_dialog.begin()
         CardSetupWorker(self._queue).start()
 
     def _browse_input(self):
@@ -893,17 +975,20 @@ class AMRSearchApp:
             self._on_amr_done(msg)
         elif k == 'error':
             self._on_error(msg['msg'])
+        elif k == 'card_progress':
+            self._card_dialog.update_progress(msg['value'], msg['msg'])
         elif k in ('card_done', 'card_error'):
             self.card_btn.configure(state=tk.NORMAL)
             self.run_btn.configure(state=tk.NORMAL)
             if k == 'card_done':
                 self._select_card_db(_CARD_DB)
-                self._update_progress(100, f'CARD {CARD_VERSION} ready')
+                self._status_var.set(f'CARD {CARD_VERSION} ready')
+                self._card_dialog.ready()
                 self._log(f'CARD database ready: {_CARD_DB}')
             else:
-                self._update_progress(0, 'CARD setup failed')
+                self._status_var.set('CARD setup failed')
+                self._card_dialog.failed(msg['msg'])
                 self._log(f"CARD setup failed: {msg['msg']}")
-                messagebox.showerror('CARD setup failed', msg['msg'])
 
         elif k == 'sp_log':
             self._log(msg['msg'])

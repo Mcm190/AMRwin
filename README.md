@@ -9,7 +9,7 @@ Get the Windows EXE or Linux AppImage from the [latest release](https://github.c
 - **Windows** — Open `AMRSearch_portable.exe` in a writable folder. It extracts the app alongside itself and launches it.
 - **Linux** — Run `chmod +x AMRWin-x86_64.AppImage` and then `./AMRWin-x86_64.AppImage`. On systems without FUSE, use `./AMRWin-x86_64.AppImage --appimage-extract-and-run`. Reports default to `~/.local/share/amrwin/reports`, or `$XDG_DATA_HOME/amrwin/reports` if set.
 
-On first launch, choose **Yes** in **Initial Setup** to download CARD 4.0.2 directly from McMaster and build the AMR database and ARO index. You can also choose **Set up CARD 4.0.2** later in the Files panel. You can search offline after setup. **Help → About AMRWin** shows the bundled NCBI 16S build date and the selected CARD version. Local builds also show the bundled CARD version. [CARD terms of use](https://card.mcmaster.ca/about)
+On first launch, the main window opens and shows **Initial Setup**. Choose **Set up CARD 4.0.2** to download the data from McMaster. The dialog tracks the download and database build. When it says **Ready**, click **OK** to start searching. You can also run setup later from the Files panel. You can search offline after setup. **Help → About AMRWin** shows the bundled NCBI 16S build date and the selected CARD version. Local builds also show the bundled CARD version. [CARD terms of use](https://card.mcmaster.ca/about)
 
 ## Screenshots
 
@@ -77,7 +77,7 @@ Input file (FASTA / FASTQ / AB1)
 
 ### CARD Database
 
-AMRWin v1.0.1 uses CARD Broad Street 4.0.2, released in August 2026. The default database combines nucleotide reference sequences from the protein homolog and protein variant models. The ARO index adds gene names, drug classes, resistance mechanisms, and gene families. A variant-model hit reports a reference alignment. Confirming a specific resistance mutation requires mutation-aware analysis. [CARD downloads](https://card.mcmaster.ca/download)
+AMRWin v1.0.2 uses CARD Broad Street 4.0.2, released in August 2026. The default database combines nucleotide reference sequences from the protein homolog and protein variant models. The ARO index adds gene names, drug classes, resistance mechanisms, and gene families. A variant-model hit reports a reference alignment. Confirming a specific resistance mutation requires mutation-aware analysis. [CARD downloads](https://card.mcmaster.ca/download)
 
 ### Species Identification
 
@@ -192,7 +192,7 @@ Open `reports/amrwin-report.xlsx` in GridCraft or another XLSX viewer. The workb
 # Fetch the current CARD release from McMaster
 .venv/bin/python loaders/build_amr_db.py --latest --out amr_db
 
-# Build only the protein homolog models from the v1.0.1 CARD release
+# Build only the protein homolog models from the pinned CARD release
 .venv/bin/python loaders/build_amr_db.py --models homolog --out amr_db
 ```
 
