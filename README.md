@@ -1,4 +1,4 @@
-# AMRWin - Antimicrobial Resistance Gene Search for Windows
+# AMRWin - Antimicrobial Resistance Gene Search for Windows/Linux
 
 A standalone Windows desktop application for detecting antimicrobial resistance (AMR) genes in DNA sequences. Drop in a genome assembly, FASTQ reads, or a Sanger AB1 file and AMRWin runs BLAST+ against the CARD database, colour-codes hits by drug class, identifies the bacterial species from 16S reads, and exports results to TSV or Excel. Everything is bundled: no Python, no BLAST+ installation, no database setup required.
 
