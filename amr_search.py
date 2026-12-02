@@ -1,4 +1,4 @@
-"""Search FASTA or FASTQ reads against the CARD AMR BLAST database.
+"""Search nucleotide sequence files and links against the CARD AMR BLAST database.
 
 Runs blastn, annotates hits against the CARD ARO index (gene name, drug class,
 resistance mechanism, AMR gene family), and writes a results table.
@@ -24,14 +24,15 @@ from collections import Counter
 from rich.console import Console
 from rich.table import Table
 from rich.panel import Panel
-from rich.progress import (
-    Progress, SpinnerColumn, BarColumn, TextColumn,
-    TimeElapsedColumn, MofNCompleteColumn,
-)
+from rich.markup import escape
+from rich.progress import Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
 from rich import box
 from rich.text import Text
 from rich.columns import Columns
 from rich.padding import Padding
+
+from loaders.build_amr_db import card_version_status, latest_card_version
+from sequence_input import input_name, prepare_sequence, remote_input, report_stem
 
 console = Console()
 
@@ -151,84 +152,6 @@ def parse_aro_from_sseqid(sseqid: str) -> str:
     return ''
 
 
-def count_fastq_reads(path: Path) -> int:
-    """Count reads by counting lines and dividing by 4."""
-    with open(path, 'rb') as f:
-        return sum(1 for _ in f) // 4
-
-
-def fastq_to_fasta(fastq_path: Path, fasta_path: Path, total: int) -> int:
-    count = 0
-    with Progress(
-        SpinnerColumn(),
-        TextColumn("[bold cyan]Converting FASTQ → FASTA"),
-        BarColumn(bar_width=40),
-        MofNCompleteColumn(),
-        TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
-        TimeElapsedColumn(),
-        console=console,
-    ) as progress:
-        task = progress.add_task("convert", total=total)
-        with open(fastq_path) as fq, open(fasta_path, 'w') as fa:
-            while True:
-                header = fq.readline()
-                if not header:
-                    break
-                seq = fq.readline().rstrip()
-                fq.readline()
-                fq.readline()
-                fa.write(f">{header[1:]}{seq}\n")
-                count += 1
-                progress.advance(task)
-    return count
-
-
-def ab1_to_fasta(ab1_path: Path, fasta_path: Path) -> int:
-    try:
-        from Bio import SeqIO
-    except ImportError:
-        console.print("[red]BioPython required for .ab1 input: pip install biopython[/red]")
-        sys.exit(1)
-    count = 0
-    with open(fasta_path, 'w') as out:
-        for rec in SeqIO.parse(str(ab1_path), 'abi'):
-            out.write(f">{rec.id}\n{rec.seq}\n")
-            count += 1
-    return count
-
-
-def prepare_fasta(input_path: Path, tmp_dir: Path) -> tuple[Path, int]:
-    suffix = input_path.suffix.lower()
-    if suffix in ('.fq', '.fastq', '.fastqsanger', '.sanger'):
-        fasta = tmp_dir / 'input.fasta'
-        with console.status("[cyan]Counting reads…"):
-            total = count_fastq_reads(input_path)
-        count = fastq_to_fasta(input_path, fasta, total)
-        return fasta, count
-    if suffix == '.ab1':
-        fasta = tmp_dir / 'input.fasta'
-        with console.status("[cyan]Reading Sanger trace…"):
-            count = ab1_to_fasta(input_path, fasta)
-        return fasta, count
-    # FASTA
-    with console.status("[cyan]Counting sequences…"):
-        count = sum(1 for line in open(input_path) if line.startswith('>'))
-    return input_path, count
-
-
-def max_seq_len(fasta: Path) -> int:
-    """Return the length of the longest sequence in a FASTA file."""
-    max_len = cur_len = 0
-    with open(fasta) as f:
-        for line in f:
-            if line.startswith('>'):
-                max_len = max(max_len, cur_len)
-                cur_len = 0
-            else:
-                cur_len += len(line.rstrip())
-    return max(max_len, cur_len)
-
-
 def blast_db_arg(db: Path) -> str:
     # BLAST parses database names as a space-separated list inside -db.
     value = str(db)
@@ -258,13 +181,15 @@ def run_blast(fasta: Path, db: Path, out_tsv: Path, workers: int, evalue: float)
         console=console,
     ) as progress:
         task = progress.add_task("blast", total=None, threads=workers)
-        while proc.poll() is None:
-            progress.advance(task)
-            time.sleep(0.1)
+        while True:
+            try:
+                _, stderr = proc.communicate(timeout=0.1)
+                break
+            except subprocess.TimeoutExpired:
+                progress.advance(task)
 
-    _, stderr = proc.communicate()
     if proc.returncode != 0:
-        console.print(f"[red]BLAST failed:[/red]\n{stderr.decode()}")
+        console.print(f"BLAST failed:\n{stderr.decode(errors='replace')}", markup=False, style='red')
         sys.exit(1)
 
     elapsed = time.time() - start
@@ -521,6 +446,8 @@ def write_xlsx(results: list[dict], path: Path, total_reads: int) -> None:
         ]
         for col_i, val in enumerate(row_vals, 1):
             cell = ws.cell(row=row_i, column=col_i, value=val)
+            if isinstance(val, str):
+                cell.data_type = 's'
             cell.fill      = fill
             cell.border    = border
             cell.alignment = center if col_i in (1, 6, 7, 8, 9, 10, 11) else left
@@ -748,8 +675,11 @@ def write_xlsx(results: list[dict], path: Path, total_reads: int) -> None:
 
 def main():
     ap = argparse.ArgumentParser(description='Search reads for AMR genes against CARD')
-    ap.add_argument('--input',  required=True,
-                    help='Input reads: .fasta, .fa, .fastq, .fq, .fastqsanger, or .ab1')
+    ap.add_argument('--input',
+                    help='Local sequence file or direct HTTP(S) link. Supports FASTA, FASTQ, AB1, '
+                         'SFF, GenBank, EMBL, GFA, PHD and SAM, including compressed files')
+    ap.add_argument('--check-card', action='store_true',
+                    help='Compare the selected database with the latest CARD release from McMaster')
     ap.add_argument('--db',     default='amr_db',
                     help='BLAST DB prefix (default: amr_db)')
     ap.add_argument('--index',  default=None,
@@ -772,23 +702,32 @@ def main():
                     help=f'BLAST threads (default: {DEFAULT_WORKERS})')
     args = ap.parse_args()
 
-    input_path = Path(args.input)
-    if not input_path.exists():
-        console.print(f"[red]Input file not found:[/red] {input_path}")
-        sys.exit(1)
+    if not args.input and not args.check_card:
+        ap.error('--input is required unless using --check-card by itself')
 
+    db_path = Path(args.db)
+    if args.check_card:
+        try:
+            console.print(card_version_status(db_path, latest_card_version()))
+        except (OSError, ValueError) as exc:
+            console.print(f'Could not check CARD version: {exc}', markup=False)
+            if not args.input:
+                sys.exit(1)
+    if not args.input:
+        return
+
+    source = args.input
+    label = (input_name(source) or 'sequence link') if remote_input(source) else source
+    stem = report_stem(source)
     reports_dir = Path('reports')
     reports_dir.mkdir(exist_ok=True)
 
-    db_path    = Path(args.db)
     index_path = Path(args.index) if args.index else db_path.with_name(db_path.stem + '_aro_index.tsv')
-    out_path   = Path(args.out)   if args.out   else \
-                 reports_dir / (input_path.stem + '_amr_hits.tsv')
-    xlsx_path  = Path(args.xlsx)  if args.xlsx  else \
-                 reports_dir / (input_path.stem + '_amr_hits.xlsx')
+    out_path = Path(args.out) if args.out else reports_dir / (stem + '_amr_hits.tsv')
+    xlsx_path = Path(args.xlsx) if args.xlsx else reports_dir / (stem + '_amr_hits.xlsx')
 
     console.print(Panel(
-        f"[dim]Input  :[/dim]  [bold]{input_path}[/bold]\n"
+        f"[dim]Input  :[/dim]  [bold]{escape(label)}[/bold]\n"
         f"[dim]DB     :[/dim]  [bold]{db_path}[/bold]\n"
         f"[dim]Output :[/dim]  [bold]{out_path}[/bold]\n"
         f"[dim]Filters:[/dim]  "
@@ -811,16 +750,16 @@ def main():
     console.print()
 
     with tempfile.TemporaryDirectory(prefix='amr_search_') as tmp_str:
-        tmp       = Path(tmp_str)
-        fasta, n  = prepare_fasta(input_path, tmp)
+        tmp = Path(tmp_str)
         blast_out = tmp / 'blast_raw.tsv'
-
-        # Auto-detect assembly vs. read mode if not forced by the user.
-        if args.assembly is None:
-            longest = max_seq_len(fasta)
-            assembly_mode = longest >= ASSEMBLY_SEQ_LEN_THRESHOLD
-        else:
-            assembly_mode = args.assembly
+        with console.status('Opening sequence input…') as progress:
+            try:
+                prepared = prepare_sequence(source, tmp, progress.update)
+            except Exception as exc:
+                console.print(f'Could not read sequence input: {exc}', markup=False, style='red')
+                sys.exit(1)
+        n = prepared.count
+        assembly_mode = args.assembly or prepared.longest >= ASSEMBLY_SEQ_LEN_THRESHOLD
 
         mode_label = "[yellow]assembly[/yellow]" if assembly_mode else "[cyan]reads[/cyan]"
         console.print(f"\n  [dim]Sequences to search:[/dim] [bold]{n:,}[/bold]  "
@@ -829,7 +768,7 @@ def main():
             console.print(f"  [dim](using gene coverage ≥ {args.min_scovs}% filter)[/dim]")
         console.print()
 
-        run_blast(fasta, db_path, blast_out, args.workers, args.evalue)
+        run_blast(prepared.fasta, db_path, blast_out, args.workers, args.evalue)
         results = parse_blast(blast_out, aro_index, args.min_identity, args.min_qcovs,
                               assembly_mode=assembly_mode, min_scovs=args.min_scovs)
 

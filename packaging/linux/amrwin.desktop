@@ -2,7 +2,7 @@
 Type=Application
 Name=AMRWin
 Comment=Search sequences for antimicrobial resistance genes
-Exec=AppRun
+Exec=AppRun %f
 Icon=amrwin
 Terminal=false
 Categories=Science;Biology;

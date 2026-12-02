@@ -5,6 +5,7 @@
 
 Unicode true
 SetCompressor /SOLID lzma
+!include FileFunc.nsh
 
 !define APPNAME   "AMR Search"
 !define APPEXE    "AMRSearch.exe"
@@ -25,5 +26,6 @@ SectionEnd
 
 Section "Launch"
     SetOutPath "$INSTDIR"
-    Exec '"$INSTDIR\${APPEXE}"'
+    ${GetParameters} $0
+    Exec '"$INSTDIR\${APPEXE}" $0'
 SectionEnd

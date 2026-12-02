@@ -1,6 +1,6 @@
 # AMRWin - Antimicrobial Resistance Gene Search for Windows/Linux
 
-AMRWin searches FASTA assemblies, FASTQ reads, and Sanger AB1 files for antimicrobial resistance genes using BLAST+ and the Comprehensive Antibiotic Resistance Database (CARD). The desktop app can also identify bacterial species from 16S rRNA reads and export TSV and Excel reports.
+AMRWin searches nucleotide sequence files and direct sequence links for antimicrobial resistance genes using BLAST+ and the Comprehensive Antibiotic Resistance Database (CARD). The desktop app can also identify bacterial species from 16S rRNA reads and export TSV and Excel reports.
 
 ## Download
 
@@ -9,7 +9,27 @@ Get the Windows EXE or Linux AppImage from the [latest release](https://github.c
 - **Windows** — Open `AMRSearch_portable.exe` in a writable folder. It extracts the app alongside itself and launches it.
 - **Linux** — Run `chmod +x AMRWin-x86_64.AppImage` and then `./AMRWin-x86_64.AppImage`. On systems without FUSE, use `./AMRWin-x86_64.AppImage --appimage-extract-and-run`. Reports default to `~/.local/share/amrwin/reports`, or `$XDG_DATA_HOME/amrwin/reports` if set.
 
-On first launch, the main window opens and shows **Initial Setup**. Choose **Set up CARD 4.0.2** to download the data from McMaster. The dialog tracks the download and database build. When it says **Ready**, click **OK** to start searching. You can also run setup later from the Files panel. You can search offline after setup. **Help → About AMRWin** shows the bundled NCBI 16S build date and the selected CARD version. Local builds also show the bundled CARD version. [CARD terms of use](https://card.mcmaster.ca/about)
+On first launch, the main window opens and shows **Initial Setup**. Choose **Set up CARD 4.0.2** to download the data from McMaster. The dialog tracks the download and database build. When it says **Ready**, click **OK** to start searching. You can also run setup later from the Files panel.
+
+AMRWin checks McMaster's latest CARD release at startup. The Files panel compares it with the selected database and offers a **Check CARD version** button to refresh the comparison. Local files can be searched offline after setup. **Help → About AMRWin** shows the selected CARD version and the bundled NCBI 16S build date. [CARD terms of use](https://card.mcmaster.ca/about)
+
+## Open a sequence file or link
+
+Browse for a file or paste a direct HTTP or HTTPS sequence link into **Sequence file or URL**, then select **Run Search + Speciation**. The scanner detects the format from the sequence data, including links and files without a recognised extension. AMRWin reads the link once and removes its temporary query files after the scan.
+
+You can also launch the scanner with a file or link as its first argument to fill in the input when it opens. For example, run `./AMRWin-x86_64.AppImage "reads.fastq.gz"` on Linux or `& .\AMRSearch.exe "reads.fastq.gz"` in PowerShell after extracting the Windows package.
+
+| Input | Common extensions |
+| --- | --- |
+| FASTA assemblies, amplicons and reads | `.fasta`, `.fa`, `.fna`, `.ffn`, `.fsa`, `.fas`, `.fnt`, `.mfa` |
+| FASTQ reads, including wrapped records | `.fastq`, `.fq`, `.fastqsanger`, `.sanger`, `.fastq-sanger`, `.fastq-illumina`, `.fastq-solexa` |
+| Sanger trace and base calls | `.ab1`, `.abi`, `.abif`, `.phd`, `.phd.1` |
+| Standard Flowgram Format | `.sff` |
+| GenBank and EMBL flat files | `.gb`, `.gbk`, `.gbff`, `.genbank`, `.embl`, `.emb` |
+| GFA 1 and 2 assembly graphs with embedded sequences | `.gfa`, `.gfa1`, `.gfa2` |
+| SAM records with primary read sequences | `.sam` |
+
+Inputs may be compressed with gzip or BGZF (`.gz`, `.bgz`, `.bgzf`), bzip2 (`.bz2`), or xz (`.xz`).
 
 ## Screenshots
 
@@ -29,7 +49,7 @@ On first launch, the main window opens and shows **Initial Setup**. Choose **Set
 
 ## Features
 
-- **Sequence input** - FASTA (assemblies or amplicons), FASTQ short reads, and Sanger AB1 files
+- **Sequence input** - auto-detected local or linked nucleotide files, with compression support
 - **CARD BLAST search** - nucleotide BLAST against homolog and chromosomal variant resistance models
 - **Colour-coded results** - hits ranked by clinical priority (carbapenems, colistin, glycopeptides, fluoroquinolones, and more)
 - **Speciation** - optional 16S rRNA BLAST assigns a species call with identity statistics
@@ -46,11 +66,10 @@ On first launch, the main window opens and shows **Initial Setup**. Choose **Set
 ### Pipeline
 
 ```
-Input file (FASTA / FASTQ / AB1)
+Sequence file or direct link
         |
         v
-  Format conversion
-  FASTQ -> FASTA    AB1 -> FASTA
+  Detect format and prepare FASTA
         |
         v
   Auto-detect mode
@@ -77,7 +96,7 @@ Input file (FASTA / FASTQ / AB1)
 
 ### CARD Database
 
-AMRWin v1.0.3 uses CARD Broad Street 4.0.2, released in August 2026. The default database combines nucleotide reference sequences from the protein homolog and protein variant models. The ARO index adds gene names, drug classes, resistance mechanisms, and gene families. A variant-model hit reports a reference alignment. Confirming a specific resistance mutation requires mutation-aware analysis. [CARD downloads](https://card.mcmaster.ca/download)
+AMRWin's default setup installs CARD Broad Street 4.0.2, released in August 2026. The default database combines nucleotide reference sequences from the protein homolog and protein variant models. The ARO index adds gene names, drug classes, resistance mechanisms, and gene families. A variant-model hit reports a reference alignment. Confirming a specific resistance mutation requires mutation-aware analysis. [CARD downloads](https://card.mcmaster.ca/download)
 
 ### Species Identification
 
@@ -156,8 +175,14 @@ Run `amr_search.py` with Python from the source checkout after installing the re
 .venv/bin/python amr_search.py --input test_samples.fasta --db amr_db
 
 # Search FASTQ reads and choose both report paths
-.venv/bin/python amr_search.py --input reads.fastq --db amr_db \
+.venv/bin/python amr_search.py --input reads.fastq.gz --db amr_db \
     --out reads.tsv --xlsx reads.xlsx --workers 4
+
+# Search a direct URL and check CARD before the scan
+.venv/bin/python amr_search.py --input "$SEQUENCE_URL" --db amr_db --check-card
+
+# Check the database version by itself
+.venv/bin/python amr_search.py --db amr_db --check-card
 
 # Force assembly mode on a contig file and require 90% gene coverage
 .venv/bin/python amr_search.py --input assembly.fasta --db amr_db \

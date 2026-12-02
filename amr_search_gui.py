@@ -1,4 +1,4 @@
-"""AMR Search GUI — Windows desktop interface for the CARD BLAST pipeline."""
+"""Desktop interface for the CARD BLAST pipeline."""
 
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, scrolledtext
@@ -35,11 +35,12 @@ _REPORTS = (_DATA if os.environ.get('APPIMAGE') else _BASE) / 'reports'
 sys.path.insert(0, str(_SRC))
 from amr_search import (
     load_aro_index, parse_blast, write_tsv, write_xlsx,
-    ab1_to_fasta, blast_db_arg, BLAST_FIELDS,
+    blast_db_arg, BLAST_FIELDS,
     DEFAULT_IDENTITY, DEFAULT_QCOVS, DEFAULT_SCOVS, DEFAULT_EVALUE,
     DEFAULT_WORKERS, ASSEMBLY_SEQ_LEN_THRESHOLD,
 )
-from loaders.build_amr_db import CARD_VERSION, build_card_db
+from loaders.build_amr_db import CARD_VERSION, build_card_db, card_version_status, latest_card_version
+from sequence_input import SEQUENCE_FILTERS, input_name, prepare_sequence, remote_input, report_stem
 
 _CARD_DB = _DATA / 'card' / CARD_VERSION / 'amr_db'
 
@@ -90,47 +91,6 @@ SPECIES_FIELDS = 'qseqid sseqid pident length qcovs evalue bitscore stitle'
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────
-
-def count_sequences(path: Path) -> int:
-    return sum(1 for line in open(path, errors='replace') if line.startswith('>'))
-
-
-def count_fastq_reads(path: Path) -> int:
-    with open(path, 'rb') as f:
-        return sum(1 for _ in f) // 4
-
-
-def fastq_to_fasta(fastq_path: Path, fasta_path: Path, progress_cb=None) -> int:
-    total = count_fastq_reads(fastq_path)
-    count = 0
-    with open(fastq_path, errors='replace') as fq, open(fasta_path, 'w') as fa:
-        while True:
-            header = fq.readline()
-            if not header:
-                break
-            seq = fq.readline().rstrip()
-            fq.readline()
-            fq.readline()
-            fa.write(f">{header[1:]}{seq}\n")
-            count += 1
-            if progress_cb and count % 2000 == 0:
-                progress_cb(count, total)
-    if progress_cb:
-        progress_cb(count, total)
-    return count
-
-
-def max_seq_len(fasta: Path) -> int:
-    max_len = cur_len = 0
-    with open(fasta, errors='replace') as f:
-        for line in f:
-            if line.startswith('>'):
-                max_len = max(max_len, cur_len)
-                cur_len = 0
-            else:
-                cur_len += len(line.rstrip())
-    return max(max_len, cur_len)
-
 
 def tag_for(drug_class: str) -> str:
     dc = drug_class.lower()
@@ -191,14 +151,15 @@ class SearchWorker(threading.Thread):
 
     def _run(self):
         p = self.params
-        input_path = Path(p['input'])
+        source = p['input']
         db_path    = Path(p['db'])
         index_path = Path(p['index']) if p.get('index') else \
                      db_path.with_name(db_path.stem + '_aro_index.tsv')
         out_path   = Path(p['out'])
         xlsx_path  = Path(p['xlsx'])
 
-        self.emit('log', msg=f"Input:  {input_path}")
+        label = (input_name(source) or 'sequence link') if remote_input(source) else source
+        self.emit('log', msg=f"Input:  {label}")
         self.emit('log', msg=f"AMR DB: {db_path}")
         self.emit('log', msg=f"Params: identity>={p['min_identity']}%  "
                              f"coverage>={p['min_qcovs']}%  "
@@ -214,30 +175,15 @@ class SearchWorker(threading.Thread):
 
         with tempfile.TemporaryDirectory(prefix='amr_gui_') as tmp_str:
             tmp = Path(tmp_str)
-            suffix = input_path.suffix.lower()
-
-            if suffix in ('.fq', '.fastq', '.fastqsanger', '.sanger'):
-                self.emit('status', msg="Converting FASTQ -> FASTA...")
-                fasta = tmp / 'input.fasta'
-                def prog(cur, tot):
-                    pct = int(100 * cur / max(tot, 1))
-                    self.emit('progress', value=pct, msg=f"Converting: {cur:,}/{tot:,} reads")
-                n = fastq_to_fasta(input_path, fasta, prog)
-            elif suffix == '.ab1':
-                self.emit('status', msg="Reading Sanger trace...")
-                fasta = tmp / 'input.fasta'
-                n = ab1_to_fasta(input_path, fasta)
-            else:
-                self.emit('status', msg="Counting sequences...")
-                fasta = input_path
-                n = count_sequences(fasta)
+            prepared = prepare_sequence(source, tmp, lambda msg: self.emit('status', msg=msg))
+            fasta, n = prepared.fasta, prepared.count
 
             self.emit('log', msg=f"Sequences: {n:,}")
             self.emit('progress', value=5, msg=f"{n:,} sequences ready")
 
             force = p.get('force_assembly')
             if force is None:
-                longest = max_seq_len(fasta)
+                longest = prepared.longest
                 assembly_mode = longest >= ASSEMBLY_SEQ_LEN_THRESHOLD
                 self.emit('log', msg=f"Mode auto: {'assembly' if assembly_mode else 'reads'} "
                                      f"(longest seq {longest:,} bp)")
@@ -261,15 +207,17 @@ class SearchWorker(threading.Thread):
             self.emit('log', msg="CMD: " + " ".join(cmd))
             start = time.time()
             proc = subprocess.Popen(
-                cmd, stderr=subprocess.PIPE, stdout=subprocess.PIPE,
+                cmd, stderr=subprocess.PIPE, stdout=subprocess.DEVNULL,
                 creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0,
                 env=_tool_env(blastn),
             )
-            while proc.poll() is None:
-                self.emit('progress', value=-1,
-                          msg=f"AMR BLAST running... {time.time()-start:.0f}s")
-                time.sleep(0.4)
-            _, stderr = proc.communicate()
+            self.emit('progress', value=-1, msg="AMR BLAST running...")
+            while True:
+                try:
+                    _, stderr = proc.communicate(timeout=0.4)
+                    break
+                except subprocess.TimeoutExpired:
+                    self.emit('progress', value=-1, msg=f"AMR BLAST running... {time.time()-start:.0f}s")
             elapsed = time.time() - start
             if proc.returncode != 0:
                 self.emit('error', msg=f"BLAST failed (exit {proc.returncode}):\n"
@@ -292,109 +240,88 @@ class SearchWorker(threading.Thread):
             self.emit('log', msg=f"Saved: {out_path.name}  |  {xlsx_path.name}")
 
             self.emit('progress', value=100, msg="AMR search done")
+            sp_db = p['sp_db']
+            speciation = bool(sp_db) and any(Path(sp_db + ext).is_file() for ext in ('.nin', '.ndb'))
             self.emit('done', results=results, total=n,
-                      out=str(out_path), xlsx=str(xlsx_path),
-                      assembly_mode=assembly_mode,
-                      input_path=str(input_path),
-                      fasta_path=str(fasta) if fasta != input_path else str(input_path))
+                      assembly_mode=assembly_mode, speciation=speciation)
+            if speciation:
+                SpeciationWorker(p, self.q).run(fasta, tmp)
 
 
 # ── Speciation worker ─────────────────────────────────────────────────────────
 
-class SpeciationWorker(threading.Thread):
+class SpeciationWorker:
     def __init__(self, params: dict, msg_queue: queue.Queue):
-        super().__init__(daemon=True)
         self.params = params
         self.q = msg_queue
 
     def emit(self, kind: str, **data):
         self.q.put({'kind': 'sp_' + kind, **data})
 
-    def run(self):
-        try:
-            self._run()
-        except Exception as exc:
-            import traceback
-            self.emit('error', msg=f"{exc}\n\n{traceback.format_exc()}")
-
-    def _run(self):
+    def run(self, fasta: Path, tmp: Path):
         p = self.params
-        input_path = Path(p['input'])
-        sp_db      = Path(p['sp_db'])
-        blastn     = p.get('blastn_path') or 'blastn'
-
+        sp_db = Path(p['sp_db'])
+        blastn = p.get('blastn_path') or 'blastn'
         self.emit('log', msg=f"Species DB: {sp_db}")
 
-        with tempfile.TemporaryDirectory(prefix='amr_sp_') as tmp_str:
-            tmp = Path(tmp_str)
-            suffix = input_path.suffix.lower()
+        sp_out = tmp / 'species_raw.tsv'
+        cmd = [
+            blastn,
+            '-query',           str(fasta),
+            '-db',              blast_db_arg(sp_db),
+            '-out',             str(sp_out),
+            '-outfmt',          f'6 {SPECIES_FIELDS}',
+            '-evalue',          '1e-6',
+            '-num_threads',     str(p.get('workers', 4)),
+            '-max_target_seqs', '1',
+            '-perc_identity',   '80',
+        ]
+        self.emit('log', msg="Species CMD: " + " ".join(cmd))
+        self.emit('status', msg="Running species BLAST...")
+        self.emit('progress', value=0, msg="Species BLAST starting...")
 
-            if suffix in ('.fq', '.fastq', '.fastqsanger', '.sanger'):
-                self.emit('status', msg="Converting FASTQ for speciation...")
-                fasta = tmp / 'sp_input.fasta'
-                fastq_to_fasta(input_path, fasta)
-            elif suffix == '.ab1':
-                fasta = tmp / 'sp_input.fasta'
-                ab1_to_fasta(input_path, fasta)
-            else:
-                fasta = input_path
+        start = time.time()
+        proc = subprocess.Popen(
+            cmd, stderr=subprocess.PIPE, stdout=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0,
+            env=_tool_env(blastn),
+        )
+        self.emit('progress', value=-1, msg="Species BLAST running...")
+        while True:
+            try:
+                _, stderr = proc.communicate(timeout=0.4)
+                break
+            except subprocess.TimeoutExpired:
+                self.emit('progress', value=-1, msg=f"Species BLAST... {time.time()-start:.0f}s")
+        elapsed = time.time() - start
 
-            sp_out = tmp / 'species_raw.tsv'
-            cmd = [
-                blastn,
-                '-query',           str(fasta),
-                '-db',              blast_db_arg(sp_db),
-                '-out',             str(sp_out),
-                '-outfmt',          f'6 {SPECIES_FIELDS}',
-                '-evalue',          '1e-6',
-                '-num_threads',     str(p.get('workers', 4)),
-                '-max_target_seqs', '1',
-                '-perc_identity',   '80',
-            ]
-            self.emit('log', msg="Species CMD: " + " ".join(cmd))
-            self.emit('status', msg="Running species BLAST...")
-            self.emit('progress', value=0, msg="Species BLAST starting...")
+        if proc.returncode != 0:
+            self.emit('error', msg=f"Species BLAST failed:\n{stderr.decode(errors='replace')}")
+            return
 
-            start = time.time()
-            proc = subprocess.Popen(
-                cmd, stderr=subprocess.PIPE, stdout=subprocess.PIPE,
-                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0,
-                env=_tool_env(blastn),
-            )
-            while proc.poll() is None:
-                self.emit('progress', value=-1,
-                          msg=f"Species BLAST... {time.time()-start:.0f}s")
-                time.sleep(0.4)
-            _, stderr = proc.communicate()
-            elapsed = time.time() - start
+        self.emit('log', msg=f"Species BLAST done in {elapsed:.1f}s")
+        self.emit('progress', value=90, msg="Parsing species hits...")
 
-            if proc.returncode != 0:
-                self.emit('error', msg=f"Species BLAST failed:\n{stderr.decode(errors='replace')}")
-                return
+        hits: list[dict] = []
+        if sp_out.exists():
+            with open(sp_out) as f:
+                for line in f:
+                    parts = line.rstrip('\n').split('\t')
+                    if len(parts) >= 8:
+                        stitle = '\t'.join(parts[7:])
+                        hits.append({
+                            'qseqid':   parts[0],
+                            'pident':   float(parts[2]),
+                            'qcovs':    float(parts[4]),
+                            'evalue':   float(parts[5]),
+                            'bitscore': float(parts[6]),
+                            'stitle':   stitle,
+                            'species':  parse_species_name(stitle),
+                        })
 
-            self.emit('log', msg=f"Species BLAST done in {elapsed:.1f}s")
-            self.emit('progress', value=90, msg="Parsing species hits...")
-
-            hits: list[dict] = []
-            if sp_out.exists():
-                with open(sp_out) as f:
-                    for line in f:
-                        parts = line.rstrip('\n').split('\t')
-                        if len(parts) >= 8:
-                            stitle = '\t'.join(parts[7:])
-                            hits.append({
-                                'qseqid':   parts[0],
-                                'pident':   float(parts[2]),
-                                'qcovs':    float(parts[4]),
-                                'evalue':   float(parts[5]),
-                                'bitscore': float(parts[6]),
-                                'stitle':   stitle,
-                                'species':  parse_species_name(stitle),
-                            })
-
-            self.emit('log', msg=f"Species hits: {len(hits)}")
-            self.emit('progress', value=100, msg="Speciation done")
-            self.emit('done', hits=hits, elapsed=elapsed)
+        self.emit('log', msg=f"Species hits: {len(hits)}")
+        self.emit('progress', value=100, msg="Speciation done")
+        self.emit('done', hits=hits, elapsed=elapsed)
 
 
 # ── CARD setup worker ──────────────────────────────────────────────────────────
@@ -506,7 +433,7 @@ class CardSetupDialog(tk.Toplevel):
 # ── main application ──────────────────────────────────────────────────────────
 
 class AMRSearchApp:
-    def __init__(self, root: tk.Tk):
+    def __init__(self, root: tk.Tk, source: str = ''):
         self.root = root
         self.root.title("AMR Search — CARD BLAST + Speciation")
         self.root.geometry("1220x860")
@@ -518,20 +445,20 @@ class AMRSearchApp:
         self._last_out  = ''
         self._last_xlsx = ''
         self._queue: queue.Queue = queue.Queue()
-        self._worker: threading.Thread | None = None
         self._amr_sort_col = ''
         self._amr_sort_rev = False
         self._sp_sort_col  = ''
         self._sp_sort_rev  = False
-        self._pending_speciation: dict | None = None
+        self._latest_card: str | None = None
         self._card_dialog: CardSetupDialog | None = None
 
         self._setup_styles()
         self._build_ui()
         self._poll_queue()
         self._auto_fill_paths()
-        if not self.db_var.get():
-            self._first_map_binding = self.root.bind('<Map>', self._after_first_map, add='+')
+        self.input_var.set(source)
+        self.db_var.trace_add('write', self._refresh_card_status)
+        self._first_map_binding = self.root.bind('<Map>', self._after_first_map, add='+')
 
     def _setup_styles(self):
         style = ttk.Style()
@@ -585,7 +512,7 @@ class AMRSearchApp:
         self.outdir_var  = tk.StringVar()
 
         for label, var, cmd in [
-            ("Input File", self.input_var,  self._browse_input),
+            ("Sequence file or URL", self.input_var, self._browse_input),
             ("AMR DB",     self.db_var,     self._browse_db),
             ("ARO Index",  self.index_var,  self._browse_index),
             ("Output Dir", self.outdir_var, self._browse_outdir),
@@ -596,8 +523,15 @@ class AMRSearchApp:
             ttk.Entry(row, textvariable=var).pack(side=tk.LEFT, fill=tk.X, expand=True)
             ttk.Button(row, text="...", width=3, command=cmd).pack(side=tk.LEFT, padx=(3, 0))
 
-        self.card_btn = ttk.Button(frm, text=f"Set up CARD {CARD_VERSION}", command=self._setup_card)
-        self.card_btn.pack(anchor=tk.W, pady=(0, 4))
+        card_row = ttk.Frame(frm)
+        card_row.pack(fill=tk.X)
+        self.card_btn = ttk.Button(card_row, text=f"Set up CARD {CARD_VERSION}", command=self._setup_card)
+        self.card_btn.pack(side=tk.LEFT, padx=(0, 4))
+        self.card_check_btn = ttk.Button(card_row, text="Check CARD version", command=self._check_card_version)
+        self.card_check_btn.pack(side=tk.LEFT)
+        self.card_status = tk.StringVar()
+        ttk.Label(frm, textvariable=self.card_status, wraplength=290, font=('Segoe UI', 8)).pack(
+            anchor=tk.W, pady=(2, 4))
 
         # Species DB (bundled — user can override with custom DB)
         ttk.Separator(frm, orient=tk.HORIZONTAL).pack(fill=tk.X, pady=(2, 4))
@@ -829,7 +763,28 @@ class AMRSearchApp:
     def _after_first_map(self, event):
         if event.widget is self.root:
             self.root.unbind('<Map>', self._first_map_binding)
+            self._check_card_version()
             self.root.after(180, self._offer_initial_setup)
+
+    def _refresh_card_status(self, *_args):
+        if self._latest_card is not None:
+            selected = self.db_var.get().strip()
+            self.card_status.set(card_version_status(Path(selected) if selected else None, self._latest_card))
+
+    def _check_card_version(self):
+        self._latest_card = None
+        self.card_status.set('Checking CARD version…')
+        self.card_check_btn.state(['disabled'])
+
+        def check():
+            try:
+                latest = latest_card_version()
+            except Exception as exc:
+                self._queue.put({'kind': 'card_check_error', 'msg': str(exc)})
+            else:
+                self._queue.put({'kind': 'card_checked', 'version': latest})
+
+        threading.Thread(target=check, daemon=True).start()
 
     def _offer_initial_setup(self):
         if not self.db_var.get():
@@ -854,9 +809,7 @@ class AMRSearchApp:
     def _browse_input(self):
         p = filedialog.askopenfilename(
             title="Select input sequence file",
-            filetypes=[("Sequence files",
-                        "*.fasta *.fa *.fna *.ffn *.fastq *.fq *.fastqsanger *.sanger *.ab1"),
-                       ("All files", "*.*")])
+            filetypes=[("Sequence files", SEQUENCE_FILTERS), ("All files", "*")])
         if p: self.input_var.set(p)
 
     def _browse_db(self):
@@ -897,11 +850,15 @@ class AMRSearchApp:
         inp = self.input_var.get().strip()
         db  = self.db_var.get().strip()
         if not inp:
-            messagebox.showerror("Missing input", "Please select an input sequence file.")
+            messagebox.showerror("Missing input", "Choose a sequence file or paste a direct URL.")
             return
-        if not Path(inp).exists():
-            messagebox.showerror("File not found", f"Input file not found:\n{inp}")
-            return
+        if not remote_input(inp):
+            if '://' in inp:
+                messagebox.showerror("Unsupported link", "Sequence links must start with http:// or https://.")
+                return
+            if not Path(inp).is_file():
+                messagebox.showerror("File not found", f"Input file not found:\n{inp}")
+                return
         if not db:
             messagebox.showerror("Missing AMR DB", f"Choose Set up CARD {CARD_VERSION} or select an AMR BLAST database.")
             return
@@ -912,7 +869,7 @@ class AMRSearchApp:
             return
 
         outdir = Path(self.outdir_var.get().strip() or str(_REPORTS))
-        stem   = Path(inp).stem
+        stem   = report_stem(inp)
         params = {
             'input':          inp,
             'db':             db,
@@ -940,10 +897,7 @@ class AMRSearchApp:
         self.prog_label_var.set("Starting...")
         self._last_out  = params['out']
         self._last_xlsx = params['xlsx']
-        self._pending_speciation = None
-
-        self._worker = SearchWorker(params, self._queue)
-        self._worker.start()
+        SearchWorker(params, self._queue).start()
 
     def _open_reports(self):
         outdir = self.outdir_var.get().strip() or str(_REPORTS)
@@ -975,6 +929,14 @@ class AMRSearchApp:
             self._on_amr_done(msg)
         elif k == 'error':
             self._on_error(msg['msg'])
+        elif k == 'card_checked':
+            self._latest_card = msg['version']
+            self.card_check_btn.state(['!disabled'])
+            self._refresh_card_status()
+        elif k == 'card_check_error':
+            self.card_check_btn.state(['!disabled'])
+            self.card_status.set('Could not check the latest CARD version.')
+            self._log(f"CARD version check failed: {msg['msg']}")
         elif k == 'card_progress':
             self._card_dialog.update_progress(msg['value'], msg['msg'])
         elif k in ('card_done', 'card_error'):
@@ -1035,21 +997,7 @@ class AMRSearchApp:
             self.export_tsv_btn.configure(state=tk.NORMAL)
             self.export_xlsx_btn.configure(state=tk.NORMAL)
 
-        # Trigger speciation if a species DB is set
-        sp_db = msg.get('sp_db') or self.sp_db_var.get().strip()
-        if sp_db and Path(sp_db + '.nin').exists() or (sp_db and Path(sp_db + '.ndb').exists()):
-            self._log("Starting speciation...")
-            self._status_var.set("Running species identification...")
-            self._update_progress(-1, "Species BLAST running...")
-            sp_params = {
-                'input':       msg.get('input_path') or self.input_var.get().strip(),
-                'sp_db':       sp_db,
-                'blastn_path': self.blastn_var.get().strip() or 'blastn',
-                'workers':     self.workers_var.get(),
-            }
-            SpeciationWorker(sp_params, self._queue).start()
-        else:
-            # No speciation — re-enable run button
+        if not msg['speciation']:
             self.run_btn.configure(state=tk.NORMAL)
             if not results:
                 messagebox.showinfo("No hits",
@@ -1289,7 +1237,7 @@ def main():
         root.iconbitmap(default='')
     except Exception:
         pass
-    AMRSearchApp(root)
+    AMRSearchApp(root, sys.argv[1] if len(sys.argv) > 1 else '')
     root.mainloop()
 
 

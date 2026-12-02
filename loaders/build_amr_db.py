@@ -14,6 +14,7 @@ Usage:
 import argparse
 import hashlib
 import json
+import re
 import shutil
 import ssl
 import subprocess
@@ -34,6 +35,7 @@ CARD_VERSION = '4.0.2'
 CARD_URL = f'https://card.mcmaster.ca/download/0/broadstreet-v{CARD_VERSION}.tar.bz2'
 CARD_SHA256 = '94b89501fc26daafbe65e4151c17a8b007dc1272c4f8201737e44e44cdd4c065'
 CARD_LATEST_URL = 'https://card.mcmaster.ca/latest/data'
+CARD_DOWNLOADS_URL = 'https://card.mcmaster.ca/download'
 DEFAULT_MODELS = ('homolog', 'variant')
 
 # FASTA files inside the CARD tarball to include in the DB
@@ -45,6 +47,43 @@ NUCLEOTIDE_MODELS = {
 
 ARO_INDEX_NAME = 'aro_index.tsv'
 ProgressCallback = Callable[[int | None, str], None]
+
+
+def card_version_key(version: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in version.split('.'))
+
+
+def latest_card_version() -> str:
+    """Read the versioned Broad Street links from the official release listing."""
+    tls = ssl.create_default_context()
+    if certifi is not None:
+        tls.load_verify_locations(certifi.where())
+    with urllib.request.urlopen(CARD_DOWNLOADS_URL, timeout=10, context=tls) as response:
+        page = response.read(2 * 1024 * 1024).decode('utf-8', errors='replace')
+    versions = re.findall(
+        r'''href\s*=\s*["'](?:https://card\.mcmaster\.ca)?/download/\d+/broadstreet-v(\d+\.\d+\.\d+)\.tar\.bz2["']''',
+        page,
+        re.IGNORECASE,
+    )
+    if not versions:
+        raise ValueError('The CARD download page did not list a versioned Broad Street release.')
+    return max(versions, key=card_version_key)
+
+
+def card_version_status(db: Path | None, latest: str) -> str:
+    if db is None:
+        return f'Latest CARD is {latest}. Select or set up an AMR database to compare.'
+    try:
+        installed = db.with_name(f'{db.name}_version.txt').read_text(encoding='utf-8').strip()
+    except (OSError, ValueError):
+        installed = ''
+    if not re.fullmatch(r'\d+\.\d+\.\d+', installed):
+        return f'Latest CARD is {latest}. The selected database has no recognised CARD version.'
+    if card_version_key(installed) < card_version_key(latest):
+        return f'CARD {installed} selected. Version {latest} is available.'
+    if installed == latest:
+        return f'CARD {installed} is up to date.'
+    return f'CARD {installed} selected. McMaster lists {latest} as the latest public release.'
 
 
 def download_card(dest: Path, url: str, progress: ProgressCallback | None = None) -> Path:
