@@ -282,3 +282,7 @@ Open `reports/amrwin-report.xlsx` in GridCraft or another XLSX viewer. The workb
 7. **PyInstaller** - PyInstaller Development Team. PyInstaller - Freeze Python applications. https://pyinstaller.org/
 
 8. **NSIS** - Nullsoft Scriptable Install System. https://nsis.sourceforge.io/
+
+9. **NCBI Datasets assembly used in the quickstart** - National Center for Biotechnology Information, National Library of Medicine. Genome assembly CD630DERM, *Clostridioides difficile* strain 630Derm, RefSeq accession `GCF_000953275.1`. [NCBI Datasets assembly record](https://www.ncbi.nlm.nih.gov/datasets/genome/GCF_000953275.1/)
+
+10. **Original genome publication** - van Eijk E, Anvar SY, Browne HP, Leung WY, Frank J, Schmitz AM, Roberts AP, and Smits WK. Complete genome sequence of the *Clostridium difficile* laboratory strain 630Δerm reveals differences from strain 630, including translocation of the mobile element CTn5. *BMC Genomics* 16, article 31 (2015). [DOI 10.1186/s12864-015-1252-7](https://doi.org/10.1186/s12864-015-1252-7)
