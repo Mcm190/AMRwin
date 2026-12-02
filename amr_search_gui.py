@@ -79,8 +79,10 @@ AMR_COL_DEFS = [
 ]
 
 SPECIES_COL_DEFS = [
+    ('Rank',        55, True),
     ('Candidate Species', 120, False),
     ('Input Seqs',  80, True),
+    ('Best Bit Score', 95, True),
     ('Avg ID%',     75, True),
     ('Min ID%',     70, True),
     ('Max ID%',     70, True),
@@ -145,6 +147,15 @@ def parse_species_hits(blast_output: Path) -> list[dict]:
                         if hit['bitscore'] >= best['bitscore'] * SPECIES_SCORE_FRACTION
                         and hit['pident'] >= best['pident'] - SPECIES_IDENTITY_MARGIN)
     return hits
+
+
+def rank_species_candidates(hits: list[dict]) -> list[tuple[str, list[dict]]]:
+    by_species: dict[str, list[dict]] = {}
+    for hit in hits:
+        by_species.setdefault(hit['species'], []).append(hit)
+    for matches in by_species.values():
+        matches.sort(key=lambda hit: (hit['bitscore'], hit['pident']), reverse=True)
+    return sorted(by_species.items(), key=lambda row: (-len(row[1]), -row[1][0]['bitscore'], row[0]))
 
 
 def _blast_tool(name: str) -> str:
@@ -509,9 +520,11 @@ class AMRSearchApp:
         left = ttk.Frame(paned, width=345)
         left.pack_propagate(False)
         paned.add(left, weight=0)
-        self._build_files(left)
-        self._build_params(left)
-        self._build_run(left)
+
+        footer = ttk.Frame(left)
+        footer.pack(side=tk.BOTTOM, fill=tk.X)
+        self._build_run(footer)
+        self._build_settings(left)
 
         right = ttk.Frame(paned)
         paned.add(right, weight=1)
@@ -520,6 +533,36 @@ class AMRSearchApp:
         self._status_var = tk.StringVar(value="Ready")
         ttk.Label(self.root, textvariable=self._status_var,
                   style='Status.TLabel').pack(side=tk.BOTTOM, fill=tk.X)
+
+    def _build_settings(self, parent):
+        canvas = tk.Canvas(parent, borderwidth=0, highlightthickness=0,
+                           background=ttk.Style().lookup('TFrame', 'background'))
+        bar = ttk.Scrollbar(parent, orient=tk.VERTICAL, command=canvas.yview)
+        canvas.configure(yscrollcommand=bar.set)
+        bar.pack(side=tk.RIGHT, fill=tk.Y)
+        canvas.pack(fill=tk.BOTH, expand=True)
+
+        settings = ttk.Frame(canvas)
+        item = canvas.create_window(0, 0, window=settings, anchor=tk.NW)
+        settings.bind('<Configure>', lambda _: canvas.configure(scrollregion=canvas.bbox(item)))
+        canvas.bind('<Configure>', lambda event: canvas.itemconfigure(item, width=event.width))
+        self._build_files(settings)
+        self._build_params(settings)
+
+        def scroll(event):
+            if canvas.yview() != (0.0, 1.0):
+                upward = event.num == 4 or event.delta > 0
+                canvas.yview_scroll(-1 if upward else 1, 'units')
+                return 'break'
+
+        def bind_scroll(widget):
+            widget.bindtags(('SettingsScroll', *widget.bindtags()))
+            for child in widget.winfo_children():
+                bind_scroll(child)
+
+        for event in ('<MouseWheel>', '<Button-4>', '<Button-5>'):
+            canvas.bind_class('SettingsScroll', event, scroll)
+        bind_scroll(canvas)
 
     def _build_files(self, parent):
         frm = ttk.LabelFrame(parent, text="Files", padding=8, style='Section.TLabelframe')
@@ -1031,7 +1074,6 @@ class AMRSearchApp:
         self.run_btn.configure(state=tk.NORMAL)
 
         hits = msg.get('hits', [])
-        self._sp_hits = hits
         self._populate_sp_tab(hits)
         self._build_summary_tab(self._results, self._last_n)
         matched = len({hit['qseqid'] for hit in hits})
@@ -1105,24 +1147,21 @@ class AMRSearchApp:
             self.sp_conf_var.set("")
             return
 
-        # Aggregate by species
-        by_sp: dict[str, list[dict]] = {}
-        for h in hits:
-            by_sp.setdefault(h['species'], []).append(h)
-
-        rows = sorted(by_sp.items(), key=lambda row: (-len(row[1]), row[0]))
+        rows = rank_species_candidates(hits)
         candidates_per_query = Counter(hit['qseqid'] for hit in hits)
+        self._sp_hits = []
 
-        for sp, sp_hits in rows:
+        for rank, (sp, sp_hits) in enumerate(rows, start=1):
+            self._sp_hits.extend({**hit, 'rank': rank} for hit in sp_hits)
             idents = [h['pident'] for h in sp_hits]
             covs   = [h['ref_cov'] for h in sp_hits]
-            top_id = max(sp_hits, key=lambda h: h['bitscore'])['stitle'][:80]
-            vals   = (sp, len(sp_hits),
+            top = sp_hits[0]
+            vals   = (rank, sp, len(sp_hits), f"{top['bitscore']:.1f}",
                       f"{sum(idents)/len(idents):.1f}",
                       f"{min(idents):.1f}",
                       f"{max(idents):.1f}",
                       f"{sum(covs)/len(covs):.1f}",
-                      top_id)
+                      top['stitle'][:80])
             self.sp_tree.insert('', tk.END, values=vals)
 
         top_sp, top_hits_list = rows[0]
@@ -1206,7 +1245,7 @@ class AMRSearchApp:
             initialfile="species_hits.tsv")
         if not p: return
         with open(p, 'w', newline='') as f:
-            w = csv.DictWriter(f, fieldnames=['qseqid', 'species', 'pident', 'qcovs', 'ref_cov',
+            w = csv.DictWriter(f, fieldnames=['qseqid', 'rank', 'species', 'pident', 'qcovs', 'ref_cov',
                                                'evalue', 'bitscore', 'stitle'],
                                delimiter='\t')
             w.writeheader()
