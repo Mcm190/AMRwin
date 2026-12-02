@@ -14,6 +14,7 @@ import time
 import re
 from pathlib import Path
 from collections import Counter
+from itertools import groupby
 
 # ── locate app base directory (works both frozen and from source) ────────────
 if getattr(sys, 'frozen', False):
@@ -78,16 +79,19 @@ AMR_COL_DEFS = [
 ]
 
 SPECIES_COL_DEFS = [
-    ('Species',    120, False),
-    ('Sequences',   80, True),
+    ('Candidate Species', 120, False),
+    ('Input Seqs',  80, True),
     ('Avg ID%',     75, True),
     ('Min ID%',     70, True),
     ('Max ID%',     70, True),
-    ('Avg Cov%',    75, True),
+    ('Avg 16S Cov%', 75, True),
     ('Top Hit ID',  200, False),
 ]
 
-SPECIES_FIELDS = 'qseqid sseqid pident length qcovs evalue bitscore stitle'
+SPECIES_FIELDS = 'qseqid pident qstart qend qlen sstart send slen evalue bitscore stitle'
+SPECIES_MIN_COVERAGE = 80.0
+SPECIES_SCORE_FRACTION = 0.94
+SPECIES_IDENTITY_MARGIN = 0.8
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────
@@ -110,6 +114,37 @@ def parse_species_name(stitle: str) -> str:
     if words[0].lower() in skip and len(words) > 2:
         return ' '.join(words[1:3])
     return ' '.join(words[:2]) if len(words) >= 2 else words[0]
+
+
+def parse_species_hits(blast_output: Path) -> list[dict]:
+    """Keep one comparable alignment per candidate species and input sequence."""
+    hits = []
+    with blast_output.open(encoding='utf-8', errors='replace') as file:
+        rows = csv.reader(file, delimiter='\t', quoting=csv.QUOTE_NONE)
+        for query, alignments in groupby(rows, key=lambda row: row[0]):
+            by_species = {}
+            for _, identity, qstart, qend, qlen, sstart, send, slen, evalue, bitscore, *title in alignments:
+                qcov = 100 * (abs(int(qend) - int(qstart)) + 1) / int(qlen)
+                ref_cov = 100 * (abs(int(send) - int(sstart)) + 1) / int(slen)
+                if max(qcov, ref_cov) < SPECIES_MIN_COVERAGE:
+                    continue
+                stitle = '\t'.join(title)
+                species = parse_species_name(stitle)
+                hit = {'qseqid': query, 'species': species, 'pident': float(identity),
+                       'qcovs': qcov, 'ref_cov': ref_cov, 'evalue': float(evalue),
+                       'bitscore': float(bitscore), 'stitle': stitle}
+                previous = by_species.get(species)
+                if previous is None or (hit['bitscore'], hit['pident']) > (previous['bitscore'], previous['pident']):
+                    by_species[species] = hit
+            if not by_species:
+                continue
+            best = max(by_species.values(), key=lambda h: (h['bitscore'], h['pident']))
+            # Compare similarly strong alignments. Partial references can score lower
+            # despite nearly identical bases across their comparable span.
+            hits.extend(hit for hit in by_species.values()
+                        if hit['bitscore'] >= best['bitscore'] * SPECIES_SCORE_FRACTION
+                        and hit['pident'] >= best['pident'] - SPECIES_IDENTITY_MARGIN)
+    return hits
 
 
 def _blast_tool(name: str) -> str:
@@ -273,7 +308,8 @@ class SpeciationWorker:
             '-outfmt',          f'6 {SPECIES_FIELDS}',
             '-evalue',          '1e-6',
             '-num_threads',     str(p.get('workers', 4)),
-            '-max_target_seqs', '1',
+            '-max_target_seqs', '50',
+            '-max_hsps',        '1',
             '-perc_identity',   '80',
         ]
         self.emit('log', msg="Species CMD: " + " ".join(cmd))
@@ -302,24 +338,8 @@ class SpeciationWorker:
         self.emit('log', msg=f"Species BLAST done in {elapsed:.1f}s")
         self.emit('progress', value=90, msg="Parsing species hits...")
 
-        hits: list[dict] = []
-        if sp_out.exists():
-            with open(sp_out) as f:
-                for line in f:
-                    parts = line.rstrip('\n').split('\t')
-                    if len(parts) >= 8:
-                        stitle = '\t'.join(parts[7:])
-                        hits.append({
-                            'qseqid':   parts[0],
-                            'pident':   float(parts[2]),
-                            'qcovs':    float(parts[4]),
-                            'evalue':   float(parts[5]),
-                            'bitscore': float(parts[6]),
-                            'stitle':   stitle,
-                            'species':  parse_species_name(stitle),
-                        })
-
-        self.emit('log', msg=f"Species hits: {len(hits)}")
+        hits = parse_species_hits(sp_out)
+        self.emit('log', msg=f"Candidate matches: {len(hits)}")
         self.emit('progress', value=100, msg="Speciation done")
         self.emit('done', hits=hits, elapsed=elapsed)
 
@@ -1013,8 +1033,10 @@ class AMRSearchApp:
         hits = msg.get('hits', [])
         self._sp_hits = hits
         self._populate_sp_tab(hits)
-        self._status_var.set(f"Speciation complete — {len(hits)} sequences assigned")
-        self._log(f"Speciation: {len(hits)} sequences classified")
+        self._build_summary_tab(self._results, self._last_n)
+        matched = len({hit['qseqid'] for hit in hits})
+        self._status_var.set(f"16S search complete — {matched:,}/{self._last_n:,} input sequences matched")
+        self._log(f"16S search: {matched:,} input sequences matched")
         self.nb.select(1)  # switch to Speciation tab
 
     # ── Error ─────────────────────────────────────────────────────────────
@@ -1088,15 +1110,13 @@ class AMRSearchApp:
         for h in hits:
             by_sp.setdefault(h['species'], []).append(h)
 
-        # Sort by number of supporting sequences descending
-        rows = sorted(by_sp.items(), key=lambda x: -len(x[1]))
-        total_hits = len(hits)
+        rows = sorted(by_sp.items(), key=lambda row: (-len(row[1]), row[0]))
+        candidates_per_query = Counter(hit['qseqid'] for hit in hits)
 
         for sp, sp_hits in rows:
             idents = [h['pident'] for h in sp_hits]
-            covs   = [h['qcovs']  for h in sp_hits]
-            top_id = sp_hits[0]['stitle'][:80]
-            pct    = 100 * len(sp_hits) / total_hits
+            covs   = [h['ref_cov'] for h in sp_hits]
+            top_id = max(sp_hits, key=lambda h: h['bitscore'])['stitle'][:80]
             vals   = (sp, len(sp_hits),
                       f"{sum(idents)/len(idents):.1f}",
                       f"{min(idents):.1f}",
@@ -1105,15 +1125,13 @@ class AMRSearchApp:
                       top_id)
             self.sp_tree.insert('', tk.END, values=vals)
 
-        # Top call
         top_sp, top_hits_list = rows[0]
-        avg_id   = sum(h['pident'] for h in top_hits_list) / len(top_hits_list)
-        pct_seqs = 100 * len(top_hits_list) / total_hits
-        self.sp_call_var.set(top_sp)
+        tied = len(rows) > 1 and len(rows[1][1]) == len(top_hits_list)
+        unique_support = any(candidates_per_query[h['qseqid']] == 1 for h in top_hits_list)
+        self.sp_call_var.set('Ambiguous 16S match' if tied or not unique_support else f'Closest 16S match: {top_sp}')
         self.sp_conf_var.set(
-            f"Avg identity: {avg_id:.1f}%  |  "
-            f"{len(top_hits_list)}/{total_hits} sequences ({pct_seqs:.1f}%)  |  "
-            f"{len(rows)} species detected"
+            f"{len(candidates_per_query):,}/{self._last_n:,} input sequences matched  |  "
+            f"Candidate species: {len(rows):,}"
         )
 
         if self.export_sp_btn:
@@ -1157,7 +1175,7 @@ class AMRSearchApp:
         sp_call = self.sp_call_var.get()
         if sp_call and 'No' not in sp_call:
             lines += ['', '  Species Identification:', '  ' + '-' * 48,
-                      f'  Top call: {sp_call}',
+                      f'  {sp_call}',
                       f'  {self.sp_conf_var.get()}']
 
         self.summary_text.configure(state=tk.NORMAL)
@@ -1188,7 +1206,7 @@ class AMRSearchApp:
             initialfile="species_hits.tsv")
         if not p: return
         with open(p, 'w', newline='') as f:
-            w = csv.DictWriter(f, fieldnames=['qseqid', 'species', 'pident', 'qcovs',
+            w = csv.DictWriter(f, fieldnames=['qseqid', 'species', 'pident', 'qcovs', 'ref_cov',
                                                'evalue', 'bitscore', 'stitle'],
                                delimiter='\t')
             w.writeheader()

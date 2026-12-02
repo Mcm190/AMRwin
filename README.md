@@ -15,7 +15,7 @@ AMRWin checks McMaster's latest CARD release at startup. The Files panel compare
 
 ## Open a sequence file or link
 
-Browse for a file or paste a direct HTTP or HTTPS sequence link into **Sequence file or URL**, then select **Run Search + Speciation**. The scanner detects the format from the sequence data, including links and files without a recognised extension. AMRWin reads the link once and removes its temporary query files after the scan.
+Browse for a file or paste a direct HTTP or HTTPS sequence link or an NCBI Nucleotide FASTA-view link into **Sequence file or URL**, then select **Run Search + Speciation**. The scanner detects the format from the sequence data, including links and files without a recognised extension. AMRWin reads the link once and removes its temporary query files after the scan.
 
 You can also launch the scanner with a file or link as its first argument to fill in the input when it opens. For example, run `./AMRWin-x86_64.AppImage "reads.fastq.gz"` on Linux or `& .\AMRSearch.exe "reads.fastq.gz"` in PowerShell after extracting the Windows package.
 
@@ -100,7 +100,7 @@ AMRWin's default setup installs CARD Broad Street 4.0.2, released in August 2026
 
 ### Species Identification
 
-The desktop app can compare reads to the NCBI 16S ribosomal RNA database. It groups matching reads by species and reports the top species with support and identity statistics. Clear the **Species DB (16S)** field to run only the AMR search.
+The desktop app compares input sequences to the NCBI 16S ribosomal RNA database. It counts each input sequence once per candidate species, even when the input contains multiple 16S copies. If closely scoring species support the same input, the app may report **Ambiguous 16S match**. The table lists candidate species, sequence support, identity, and coverage of the 16S reference. Clear the **Species DB (16S)** field to run only the AMR search.
 
 ## Build a Linux AppImage
 

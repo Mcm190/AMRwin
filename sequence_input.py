@@ -12,7 +12,7 @@ from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
 import certifi
 from Bio import SeqIO
@@ -55,6 +55,22 @@ def remote_input(source: str) -> bool:
     return source.lower().startswith(('https://', 'http://'))
 
 
+def sequence_download_url(source: str) -> str:
+    """Resolve NCBI's nucleotide FASTA view to the plain-text EFetch endpoint."""
+    url = urlsplit(source)
+    if url.hostname not in ('www.ncbi.nlm.nih.gov', 'ncbi.nlm.nih.gov'):
+        return source
+    accession = re.fullmatch(r'/nuccore/([A-Za-z0-9_]+(?:\.\d+)?)/?', url.path)
+    options = parse_qs(url.query)
+    if accession is None or options.get('report') != ['fasta']:
+        return source
+    params = {'db': 'nuccore', 'id': accession[1], 'rettype': 'fasta', 'retmode': 'text'}
+    for view, efetch in [('from', 'seq_start'), ('to', 'seq_stop'), ('strand', 'strand')]:
+        if view in options and options[view][0].isdigit():
+            params[efetch] = options[view][0]
+    return 'https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?' + urlencode(params)
+
+
 def input_name(source: str) -> str:
     """Return the file name without including any URL credentials or query parameters."""
     if remote_input(source):
@@ -73,7 +89,7 @@ def report_stem(source: str) -> str:
         name = stem
     if name.lower().endswith('.phd.1'):
         name = name[:-6]
-    else:
+    elif not (remote_input(source) and re.fullmatch(r'[A-Za-z0-9_]+\.\d+', name)):
         name = Path(name).stem
     return re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', name).strip(' .') or 'sequence'
 
@@ -164,7 +180,7 @@ def prepare_sequence(source: str, tmp: Path, status: Callable[[str], None] = lam
             status('Opening sequence link…')
             tls = ssl.create_default_context()
             tls.load_verify_locations(certifi.where())
-            response = stack.enter_context(urllib.request.urlopen(source, timeout=30, context=tls))
+            response = stack.enter_context(urllib.request.urlopen(sequence_download_url(source), timeout=30, context=tls))
             if not remote_input(response.geturl()):
                 raise ValueError('The sequence link redirected outside HTTP or HTTPS.')
             raw = stack.enter_context(io.BufferedReader(response))

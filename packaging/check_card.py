@@ -18,8 +18,9 @@ from openpyxl import load_workbook
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from amr_search_gui import SearchWorker
+from amr_search_gui import SearchWorker, parse_species_hits
 from loaders.build_amr_db import ARO_INDEX_NAME, NUCLEOTIDE_MODELS, build_card_db
+from sequence_input import sequence_download_url
 
 
 def write_fixture(archive: Path, query: Path) -> None:
@@ -48,6 +49,27 @@ def verify_reports(tsv: Path, xlsx: Path) -> None:
         raise RuntimeError('Expected the annotated fixture hit')
     workbook = load_workbook(xlsx, read_only=True)
     workbook.close()
+
+
+def check_species_candidates(work: Path) -> None:
+    output = work / 'species.tsv'
+    output.write_text(
+        'contig\t99.7\t1\t1500\t4000000\t1\t1500\t1500\t0\t2800\tGenus alpha\n'
+        'contig\t99.5\t2001\t3500\t4000000\t1500\t1\t1500\t0\t2780\tGenus alpha\n'
+        'contig\t99.6\t20\t1470\t4000000\t1\t1451\t1451\t0\t2670\tGenus beta\n'
+        'contig\t100\t1\t100\t4000000\t1\t100\t1500\t0\t200\tGenus gamma\n',
+        encoding='utf-8',
+    )
+    hits = parse_species_hits(output)
+    if [(h['qseqid'], h['species'], h['ref_cov']) for h in hits] != [
+        ('contig', 'Genus alpha', 100.0), ('contig', 'Genus beta', 100.0),
+    ]:
+        raise RuntimeError('Expected a single contig with two comparable 16S candidates')
+
+    view = 'https://www.ncbi.nlm.nih.gov/nuccore/TEST123.1?report=fasta'
+    expected = 'https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=nuccore&id=TEST123.1&rettype=fasta&retmode=text'
+    if sequence_download_url(view) != expected:
+        raise RuntimeError('Expected NCBI FASTA view to resolve to EFetch')
 
 
 def check_sequence_link(work: Path, db: Path, query: Path, bin_dir: Path, env: dict) -> None:
@@ -124,6 +146,7 @@ def main() -> None:
         ], env=env, cwd=work, check=True)
         verify_reports(tsv, xlsx)
         check_sequence_link(work, db, query, bin_dir, env)
+        check_species_candidates(work)
 
 
 if __name__ == '__main__':
