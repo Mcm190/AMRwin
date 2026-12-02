@@ -2,6 +2,50 @@
 
 AMRWin searches nucleotide sequence files and direct sequence links for antimicrobial resistance genes using BLAST+ and the Comprehensive Antibiotic Resistance Database (CARD). The desktop app can also identify bacterial species from 16S rRNA reads and export TSV and Excel reports.
 
+## Quickstart with an NCBI genome
+
+This walkthrough uses the RefSeq assembly **GCF_000953275.1** from *Clostridioides difficile* strain 630Derm. Install AMRWin and complete the **Set up CARD** prompt on first launch. The screenshots use AMRWin v1.1.1 and CARD 4.0.2. [AMRWin downloads](#download) · [CARD downloads](https://card.mcmaster.ca/download)
+
+### 1. Download the genome ZIP
+
+On the **Genome assembly CD630DERM** page, click **Download**. Include **genomic FASTA** in the download and save the ZIP. The RefSeq accession on the page is `GCF_000953275.1`. [NCBI assembly page](https://www.ncbi.nlm.nih.gov/datasets/genome/GCF_000953275.1/) · [NCBI genome download guide](https://www.ncbi.nlm.nih.gov/datasets/docs/v2/how-tos/genomes/download-genome/)
+
+![NCBI Datasets page showing the Download button and RefSeq accession GCF_000953275.1](docs/images/ncbi-quickstart/01-ncbi-assembly-download.png)
+
+### 2. Extract and locate the `.fna` file
+
+Open `ncbi_dataset.zip` and extract it. Inside the extracted folder, open `ncbi_dataset`, then `data`, then `GCF_000953275.1`. If the ZIP also contains a `GCA_000953275.1` folder, use the `GCF_` folder for this walkthrough. [NCBI genome package layout](https://www.ncbi.nlm.nih.gov/datasets/docs/v2/reference-docs/data-packages/genome/)
+
+```text
+ncbi_dataset/data/GCF_000953275.1/GCF_000953275.1_CD630DERM_genomic.fna
+```
+
+![Opened ZIP archive with the RefSeq folder expanded and the genomic FNA file selected](docs/images/ncbi-quickstart/02-find-fna-in-zip.png)
+
+### 3. Open the FASTA in AMRWin
+
+Click **…** beside **Sequence file or URL**, select `GCF_000953275.1_CD630DERM_genomic.fna`, and click **Open**.
+
+![AMRWin file picker showing the extracted genomic FNA file ready to open](docs/images/ncbi-quickstart/03-select-fasta.png)
+
+### 4. Run the search
+
+Leave **Search Mode** on **Auto-detect** and keep **Species DB (16S)** filled in. Click **Run Search + Speciation** to run both comparisons on the same file.
+
+![AMRWin Files panel with the FASTA loaded, the 16S database ready, and the Run Search + Speciation button visible](docs/images/ncbi-quickstart/04-run-scan.png)
+
+### 5. Read the AMR hits
+
+Open **AMR Results**. This run returned **five CARD reference hits** from one assembly sequence. Select a row to see the ARO accession, drug class, identity, and coverage. Use **Export TSV** or **Export Excel** to save a copy. [How AMRWin uses CARD](#card-database) · [CARD database](https://card.mcmaster.ca/)
+
+![AMR Results tab showing five CARD matches and the details for a selected hit](docs/images/ncbi-quickstart/05-amr-results.png)
+
+### 6. Read the 16S match
+
+Open **Speciation**. This run ranked *Clostridioides difficile* first, with **100.0% alignment identity** and **99.8% 16S reference coverage**. The tab shows candidates from the BLAST comparison with the bundled NCBI 16S rRNA database. Click **Export Speciation TSV** to save the ranked results. [NCBI 16S BLAST database](https://ncbiinsights.ncbi.nlm.nih.gov/2020/02/21/rrna-databases/)
+
+![Speciation tab showing Clostridioides difficile ranked first with 100.0% identity and 99.8% 16S reference coverage](docs/images/ncbi-quickstart/06-16s-results.png)
+
 ## Download
 
 Get the Windows EXE or Linux AppImage from the [latest release](https://github.com/Mcm190/AMRwin/releases/latest). Both are x86-64 and include BLAST+ and the NCBI 16S database.
